@@ -1,0 +1,588 @@
+use crate::config::Config;
+use crate::db::{self, Media};
+use crate::util;
+use crate::webvideo;
+use anyhow::Result;
+use rusqlite::Connection;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+const PER_PAGE: usize = 500;
+/// 静态资源版本号：改 app.js/app.css 后 +1，强制浏览器重新拉取
+const ASSET_VER: &str = "9";
+
+pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
+    let media = db::all_media(conn)?;
+    let user_tags = build_user_tags(&media);
+    if !user_tags.is_empty() { println!("用户标注标签: {} 条", user_tags.values().map(|v| v.len()).sum::<usize>()); }
+    load_tagmap(conn, &user_tags);
+    println!("渲染 {} 个媒体 → {}", media.len(), cfg.site_dir);
+    let site = Path::new(&cfg.site_dir);
+    fs::create_dir_all(site.join("assets"))?;
+    fs::create_dir_all(site.join("t"))?;
+    for d in ["p", "f", "s", "starred", "c"] {
+        fs::create_dir_all(site.join(d))?;
+    }
+
+    // 静态资源
+    fs::write(site.join("assets/app.css"), include_str!("../assets/app.css"))?;
+    fs::write(site.join("assets/app.js"), include_str!("../assets/app.js"))?;
+    fs::copy(Path::new("assets/leaflet.js"), site.join("assets/leaflet.js"))?;
+    fs::copy(Path::new("assets/leaflet.css"), site.join("assets/leaflet.css"))?;
+
+    // 分组：year -> month -> Vec<Media>
+    let mut years: BTreeMap<String, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+    for (i, m) in media.iter().enumerate() {
+        let (y, mo) = split_time(m.taken_at.as_deref());
+        years.entry(y).or_default().entry(mo).or_default().push(i);
+    }
+
+    // 首页 / 时间线
+    write_home(cfg, &media, &years)?;
+    write_timeline_index(cfg, &media, &years)?;
+
+    for (y, months) in &years {
+        let mut mcount: Vec<(String, usize, usize)> = Vec::new();
+        for (mo, ids) in months {
+            mcount.push((mo.clone(), ids.len(), ids[0]));
+        }
+        write_year(cfg, &media, y, &mcount)?;
+        for (mo, ids) in months {
+            write_month(cfg, &media, y, mo, ids)?;
+        }
+    }
+
+    write_viewer(cfg)?;
+    write_tags(cfg, &media, conn, &user_tags)?;
+    write_map(cfg, &media)?;
+    write_places(cfg, &media, &years)?;
+    write_sources(cfg, &media)?;
+    write_search(cfg, &media)?;
+    println!("渲染完成");
+    Ok(())
+}
+
+fn year_crumbs(y: &str) -> Vec<(String, String)> {
+    vec![("相册".into(), "/".into()), ("时间线".into(), "/t/".into()), (format!("{}年", y), String::new())]
+}
+
+fn split_time(t: Option<&str>) -> (String, String) {
+    match t {
+        Some(s) if s.len() >= 7 => (s[0..4].to_string(), s[5..7].to_string()),
+        _ => ("0000".into(), "00".into()),
+    }
+}
+
+fn date_label(m: &Media) -> String {
+    match m.taken_at.as_deref() {
+        Some(s) if s.len() >= 10 => {
+            let y: i32 = s[0..4].parse().unwrap_or(0);
+            let mo: u32 = s[5..7].parse().unwrap_or(1);
+            let d: u32 = s[8..10].parse().unwrap_or(1);
+            format!("{}年{}月{}日", y, mo, d)
+        }
+        _ => "未知日期".into(),
+    }
+}
+
+fn thumb_url(cfg: &Config, key: &str, size: u32) -> String {
+    format!("{}/thumbs/{}/{}_{}.jpg", cfg.site_url, &key[..2.min(key.len())], key, size)
+}
+
+fn orig_url(cfg: &Config, m: &Media) -> String {
+    // m.path 是 Mac 路径；用 source 的 nas 前缀还原
+    // 简化：直接用 source 名 + 相对路径
+    let src = cfg.sources.iter().find(|s| s.name == m.source);
+    if let Some(s) = src {
+        if let Ok(rel) = Path::new(&m.path).strip_prefix(Path::new(&s.local)) {
+            let nas = format!("{}/{}", s.nas, rel.to_string_lossy());
+            return cfg.url_of_nas(&nas);
+        }
+    }
+    cfg.url_of_nas(&m.path)
+}
+
+fn page_shell(cfg: &Config, title: &str, active: &str, crumbs: &[(String, String)], body: &str) -> String {
+    let nav = [
+        ("/", "🖼", "照片"), ("/t/", "🕒", "时间线"), ("/c/", "📁", "合集"), ("/tags/", "☁️", "标签"), ("/p/", "📍", "地点"), ("/map/", "🗺", "地图"),
+        ("/f/", "👤", "人物"), ("/s/", "🏷", "场景"), ("/starred/", "⭐", "收藏"),
+    ];
+    let links = nav.iter().map(|(h, i, n)| {
+        let cls = if *h == active { "on" } else { "" };
+        format!(r#"<a href="{}{}" class="{}">{} {}</a>"#, cfg.site_url, h, cls, i, n)
+    }).collect::<Vec<_>>().join("");
+    let crumb_html = if crumbs.is_empty() {
+        String::new()
+    } else {
+        let mut h = String::from(r#"<div class="crumbs">"#);
+        for (i, (label, path)) in crumbs.iter().enumerate() {
+            if i > 0 { h.push_str(r#"<span class="sep">/</span>"#); }
+            if path.is_empty() {
+                h.push_str(&format!(r#"<span class="cur">{}</span>"#, util::html_escape(label)));
+            } else {
+                h.push_str(&format!(r#"<a href="{}{}">{}</a>"#, cfg.site_url, path, util::html_escape(label)));
+            }
+        }
+        h.push_str("</div>");
+        h
+    };
+    let _ = active;
+    format!(r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} · 相册</title><link rel="stylesheet" href="{site}/assets/app.css?v={ver}"></head>
+<body>
+<div class="top">
+  <a class="logo" href="{site}/"><span class="dot"></span>相册</a>
+  <form class="search" action="{site}/search/"><span>🔍</span><input name="q" placeholder="搜索年份、地点、文件名…"></form>
+  <div class="avatar">蔡</div>
+</div>
+<div class="topnav">{links}</div>
+<div class="main">{crumbs}{body}</div>
+<script>window.SITE="{site}";</script>
+<script src="{site}/assets/app.js?v={ver}"></script>
+</body></html>"#,
+        title = util::html_escape(title),
+        site = cfg.site_url,
+        ver = ASSET_VER,
+        links = links,
+        crumbs = crumb_html,
+        body = body)
+}
+
+fn tile(cfg: &Config, m: &Media, href: &str) -> String {
+    let badge = if m.kind == "video" {
+        match m.duration {
+            Some(d) if d >= 1.0 => format!(r#"<span class="badge">▶ {}</span>"#, fmt_dur(d)),
+            _ => r#"<span class="badge">▶</span>"#.to_string(),
+        }
+    } else { String::new() };
+    format!(
+        r#"<a class="tile" href="{}"><img loading="lazy" src="{}" alt="" onerror="this.style.opacity=0">{}</a>"#,
+        href, thumb_url(cfg, &m.key, 320), badge)
+}
+
+fn fmt_dur(s: f64) -> String {
+    let s = s.round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn write_home(cfg: &Config, media: &[Media], years: &BTreeMap<String, BTreeMap<String, Vec<usize>>>) -> Result<()> {
+    let mut body = String::from("<h1>相册</h1>");
+    // 年份卡片
+    body.push_str(r#"<h2>按年份 <a class="more" href="/t/">时间线</a></h2><div class="row">"#);
+    for (y, months) in years.iter().rev() {
+        if y == "0000" { continue; }
+        let ids: Vec<usize> = months.values().flatten().copied().collect();
+        if ids.is_empty() { continue; }
+        let cover = &media[*months.iter().next_back().map(|(_, v)| &v[0]).unwrap()];
+        body.push_str(&format!(
+            r#"<a class="cardplace" href="{}/t/{}/"><img loading="lazy" src="{}"><b>{}</b></a>"#,
+            cfg.site_url, y, thumb_url(cfg, &cover.key, 320), y));
+    }
+    body.push_str("</div>");
+    // 最近
+    body.push_str(&format!(r#"<h2>最近 <span class="more">{} 项</span></h2><div class="grid">"#, media.len()));
+    for (i, m) in media.iter().enumerate().take(48) {
+        let (y, mo) = split_time(m.taken_at.as_deref());
+        // 查看器按"月"取列表，索引必须是该月内的序号
+        let local = years.get(&y).and_then(|ms| ms.get(&mo))
+            .and_then(|ids| ids.iter().position(|&x| x == i)).unwrap_or(0);
+        body.push_str(&tile(cfg, m, &format!("{}/viewer.html?src=t/{}/{}&i={}", cfg.site_url, y, mo, local)));
+    }
+    body.push_str("</div>");
+    fs::write(Path::new(&cfg.site_dir).join("index.html"),
+              page_shell(cfg, "相册", "/", &[], &body))?;
+    Ok(())
+}
+
+fn write_timeline_index(cfg: &Config, media: &[Media],
+                        years: &BTreeMap<String, BTreeMap<String, Vec<usize>>>) -> Result<()> {
+    let mut body = String::from("<h1>时间线</h1>");
+    for (y, months) in years.iter().rev() {
+        if y == "0000" { continue; }
+        let ids: Vec<usize> = months.values().flatten().copied().collect();
+        if ids.is_empty() { continue; }
+        let cover = &media[*months.iter().next_back().map(|(_, v)| &v[0]).unwrap()];
+        body.push_str(&format!(
+            r#"<div class="yearbar">{}年</div><div class="months"><a class="month" href="{}/t/{}/"><img loading="lazy" src="{}"><div class="t"><span>全年</span><span>{} 项</span></div></a></div>"#,
+            y, cfg.site_url, y, thumb_url(cfg, &cover.key, 320), ids.len()));
+    }
+    fs::write(Path::new(&cfg.site_dir).join("t/index.html"),
+              page_shell(cfg, "时间线", "/t/", &[("相册".into(), "/".into()), ("时间线".into(), "".into())], &body))?;
+    Ok(())
+}
+
+fn write_year(cfg: &Config, media: &[Media], y: &str, months: &[(String, usize, usize)]) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join("t").join(y);
+    fs::create_dir_all(&dir)?;
+    let mut body = format!("<h1>{}年</h1><div class=\"months\">", y);
+    for (mo, count, first) in months.iter().rev() {
+        let cover = &media[*first];
+        body.push_str(&format!(
+            r#"<a class="month" href="{}/t/{}/{}/"><img loading="lazy" src="{}"><div class="t"><span>{}月</span><span>{} 项</span></div></a>"#,
+            cfg.site_url, y, mo, thumb_url(cfg, &cover.key, 320), mo, count));
+    }
+    body.push_str("</div>");
+    fs::write(dir.join("index.html"), page_shell(cfg, &format!("{}年", y), "/t/", &crate::render::year_crumbs(y), &body))?;
+    Ok(())
+}
+
+/// 查看器用的单条 JSON（月份/地点/人物/场景 共用）
+thread_local! {
+    static TAGMAP: std::cell::RefCell<Option<std::collections::HashMap<i64, Vec<String>>>> = std::cell::RefCell::new(None);
+}
+fn load_tagmap(conn: &Connection, user_tags: &std::collections::HashMap<i64, Vec<String>>) {
+    let mut map: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT media_id, tag FROM tags") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for row in rows.flatten() { map.entry(row.0).or_default().push(row.1); }
+        }
+    }
+    for (id, tags) in user_tags { map.entry(*id).or_default().extend(tags.iter().cloned()); }
+    TAGMAP.with(|t| *t.borrow_mut() = Some(map));
+}
+
+/// 从 NAS CGI 拉用户主动标注（jsonl：{key, note, tags}）；拉不到就空，查看器端仍实时显示
+fn build_user_tags(media: &[Media]) -> std::collections::HashMap<i64, Vec<String>> {
+    let mut out: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_millis(2000)).build();
+    let txt = match agent.get("http://127.0.0.1:18091/apps/photo/annot.cgi").call() {
+        Ok(r) => r.into_string().unwrap_or_default(),
+        Err(_) => return out,
+    };
+    let key2id: std::collections::HashMap<&str, i64> = media.iter().map(|m| (m.key.as_str(), m.id)).collect();
+    for line in txt.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let (Some(k), Some(tags)) = (v["key"].as_str(), v["tags"].as_array()) {
+                if let Some(&id) = key2id.get(k) {
+                    let e = out.entry(id).or_default();
+                    for t in tags.iter().filter_map(|x| x.as_str()) { e.push(t.to_string()); }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 「标签」云：VLM 标签 + 用户主动标注的标签，合并计数，字号 ∝ 频次
+fn write_tags(cfg: &Config, media: &[Media], conn: &Connection,
+              user_tags: &std::collections::HashMap<i64, Vec<String>>) -> Result<()> {
+    let mut cm: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    {
+        let mut st = conn.prepare("SELECT tag, COUNT(*) FROM tags GROUP BY tag")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))?;
+        for r in rows { let (t, c) = r?; *cm.entry(t).or_default() += c; }
+    }
+    let mut id2idx: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+    for (i, m) in media.iter().enumerate() { id2idx.insert(m.id, i); }
+    // 用户标签合并计数 + 每标签的媒体下标
+    let mut user_ids_by_tag: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    for (id, tags) in user_tags {
+        if let Some(&i) = id2idx.get(id) {
+            for t in tags {
+                *cm.entry(t.clone()).or_default() += 1;
+                user_ids_by_tag.entry(t.clone()).or_default().push(i);
+            }
+        }
+    }
+    let mut counts: Vec<(String, usize)> = cm.into_iter().collect();
+    counts.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
+    let dir = Path::new(&cfg.site_dir).join("tags");
+    fs::create_dir_all(&dir)?;
+    let mut cloud = String::from("<h1>标签</h1>");
+    let total_tags: usize = counts.iter().map(|c| c.1).sum();
+    cloud.push_str(&format!("<p style=\"color:#5f6368;margin:0 0 14px\">{} 个标签 · {} 条标签 · 云展示 Top 1500（其余在查看器标签芯片里）</p><div class=\"cloud\">", counts.len(), total_tags));
+    // 长尾标签近乎每照片一个词，全渲染会成链接墙；云只展示高频的
+    for (tag, c) in counts.iter().take(1500) {
+        let size = (11.0 + 3.2 * (*c as f64).ln()).min(34.0);
+        cloud.push_str(&format!("<a href=\"{}/tags/{}\" style=\"font-size:{:.0}px\">{}</a>",
+            cfg.site_url, tag.replace('/', "-"), size, util::html_escape(tag)));
+    }
+    cloud.push_str("</div>");
+    fs::write(dir.join("index.html"), page_shell(cfg, "标签", "/tags/",
+        &[("相册".into(), "/".into()), ("标签".into(), String::new())], &cloud))?;
+
+    for (tag, _) in &counts {
+        // 目录名用原文：浏览器请求时自动百分号编码，lighttpd 解码后正好对上
+        let slug = tag.replace('/', "-");
+        let mut ids: Vec<usize> = Vec::new();
+        {
+            let mut st = conn.prepare("SELECT media_id FROM tags WHERE tag=?1")?;
+            let rows = st.query_map(rusqlite::params![tag], |r| Ok(r.get::<_, i64>(0)?))?;
+            for id in rows.flatten() { if let Some(&i) = id2idx.get(&id) { ids.push(i); } }
+        }
+        if let Some(u) = user_ids_by_tag.get(tag) { ids.extend(u.iter().copied()); }
+        ids.sort(); ids.dedup();
+        if ids.is_empty() { continue; }
+        write_collection(cfg, media, &ids, &format!("tags/{}", slug), tag, "/tags/", &format!("tags/{}", slug),
+            &[("相册".into(), "/".into()), ("标签".into(), "/tags/".into()), (tag.clone(), String::new())])?;
+    }
+    Ok(())
+}
+
+/// 「地图」：GPS 实拍点（红）+ 推断地点城市质心点（蓝），Leaflet canvas 渲染
+fn write_map(cfg: &Config, media: &[Media]) -> Result<()> {
+    let geo = crate::geo::Geo::load(Path::new(&cfg.cache_dir));
+    let mut pts: Vec<String> = Vec::new();
+    let mut city_first: BTreeMap<String, (String, usize)> = BTreeMap::new();
+    for m in media {
+        if let (Some(lat), Some(lon)) = (m.lat, m.lon) {
+            pts.push(format!(r#"{{"lat":{:.5},"lon":{:.5},"t":"{}","k":"{}","n":"{}","d":"{}","c":"{}"}}"#,
+                lat, lon, m.key, if m.kind == "video" { "v" } else { "i" },
+                util::json_escape(&m.name), util::json_escape(&date_label(m)),
+                util::json_escape(m.city.as_deref().unwrap_or(""))));
+        } else if let Some(c) = m.city.as_deref() {
+            let e = city_first.entry(c.to_string()).or_insert((m.key.clone(), 0));
+            e.1 += 1;
+        }
+    }
+    for (c, (key, n)) in city_first {
+        if let Some((lat, lon)) = geo.find(&c) {
+            pts.push(format!(r#"{{"lat":{:.5},"lon":{:.5},"t":"{}","c":"{}","count":{}}}"#,
+                lat, lon, key, util::json_escape(&c), n));
+        }
+    }
+    let dir = Path::new(&cfg.site_dir).join("map");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("points.json"), format!("[{}]", pts.join(",")))?;
+
+    let body = format!(r##"<h1>地图</h1>
+<p style="color:#5f6368;margin:0 0 10px">{n} 个点 · <span style="color:#d93025">●</span> 有 GPS 实拍 · <span style="color:#1a73e8">●</span> 城市推断（质心，数字=张数）</p>
+<div id="map" style="height:calc(100vh - 190px);border-radius:12px;overflow:hidden"></div>
+<script src="{site}/assets/leaflet.js?v={ver}"></script>
+<script>
+const SITE = "{site}";
+fetch(SITE + "/map/points.json").then(r => r.json()).then(pts => {{
+  const map = L.map("map", {{ renderer: L.canvas() }}).setView([34, 110], 4);
+  L.tileLayer("https://tile.openstreetmap.org/{{z}}/{{x}}/{{y}}.png", {{ attribution: "© OpenStreetMap", maxZoom: 18 }}).addTo(map);
+  const layers = [];
+  pts.forEach(p => {{
+    const inf = !!p.count;
+    const html = `<img src="${{SITE}}/thumbs/${{p.t.slice(0,2)}}/${{p.t}}_320.jpg" style="width:140px;border-radius:6px"><br>${{p.d || ""}} ${{p.n || ""}}${{p.c ? " · " + p.c : ""}}${{inf ? " · " + p.count + " 张" : ""}}`;
+    const mk = L.circleMarker([p.lat, p.lon], {{ radius: inf ? 5 : 3.5, color: inf ? "#1a73e8" : "#d93025", fillColor: inf ? "#1a73e8" : "#d93025", fillOpacity: .75, weight: 1 }});
+    mk.bindPopup(html);
+    layers.push(mk);
+  }});
+  L.layerGroup(layers).addTo(map);
+  if (pts.length) map.fitBounds(L.latLngBounds(pts.map(p => [p.lat, p.lon])), {{ padding: [30, 30] }});
+}});
+</script>"##,
+        n = pts.len(), site = cfg.site_url, ver = ASSET_VER);
+    fs::write(dir.join("index.html"), page_shell(cfg, "地图", "/map/",
+        &[("相册".into(), "/".into()), ("地图".into(), String::new())], &body))?;
+    Ok(())
+}
+
+fn item_json(cfg: &Config, m: &Media) -> String {
+    // 视频若有网页版 MP4，则提供 w 字段供浏览器播放（.MOV 容器多数浏览器不支持）
+    let w = if m.kind == "video" && webvideo::web_path(cfg, &m.key).exists() {
+        format!(r#""w":"{}/media/{}.mp4","#, cfg.site_url, m.key)
+    } else {
+        String::new()
+    };
+    let p = m.city.as_deref().map(util::slug).unwrap_or_default();
+    let cap = m.caption.as_deref().filter(|s| !s.is_empty()).unwrap_or("");
+    let tg = TAGMAP.with(|t| t.borrow().as_ref().and_then(|mm| mm.get(&m.id).cloned()).unwrap_or_default());
+    let tg_json = format!("[{}]", tg.iter().map(|t| format!("\"{}\"", util::json_escape(t))).collect::<Vec<_>>().join(","));
+    let px = match (m.width, m.height) { (Some(w), Some(h)) => format!("{}×{}", w, h), _ => String::new() };
+    format!(
+        r#"{{"n":"{}","d":"{}","t":"{}","k":"{}",{}"o":"{}","c":"{}","cs":"{}","p":"{}","meta":"{}","dur":{},"px":"{}","sz":{},"cap":"{}","tg":{}}}"#,
+        util::json_escape(&m.name),
+        util::json_escape(&date_label(m)),
+        m.key,
+        if m.kind == "video" { "v" } else { "i" },
+        w,
+        util::json_escape(&orig_url(cfg, m)),
+        util::json_escape(m.city.as_deref().unwrap_or("")),
+        m.city_src.as_deref().unwrap_or(""),
+        p,
+        util::json_escape(m.camera.as_deref().unwrap_or("")),
+        m.duration.map(|d| format!("{:.1}", d)).unwrap_or_else(|| "null".into()),
+        px,
+        m.bytes,
+        util::json_escape(cap),
+        tg_json,
+    )
+}
+
+/// 生成一个"集合"页面：list.json + 分页网格
+/// rel_dir 例："p/ab12cd34"、"t/2014/11"；src 例："p/ab12cd34"
+fn write_collection(cfg: &Config, media: &[Media], ids: &[usize],
+                    rel_dir: &str, title: &str, active: &str, src: &str,
+                    crumbs: &[(String, String)]) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join(rel_dir);
+    fs::create_dir_all(&dir)?;
+
+    let items: Vec<String> = ids.iter().map(|&i| item_json(cfg, &media[i])).collect();
+    fs::write(dir.join("list.json"), format!(r#"{{"items":[{}]}}"#, items.join(",")))?;
+
+    let pages = (ids.len() + PER_PAGE - 1) / PER_PAGE;
+    for p in 0..pages.max(1) {
+        let start = p * PER_PAGE;
+        let end = (start + PER_PAGE).min(ids.len());
+        let mut body = format!(
+            "<h1>{} <span style=\"color:#5f6368;font-size:14px;font-weight:400\">{} 项</span></h1><div class=\"grid\">",
+            util::html_escape(title), ids.len());
+        for (k, &i) in ids[start..end].iter().enumerate() {
+            let m = &media[i];
+            body.push_str(&tile(cfg, m, &format!("{}/viewer.html?src={}&i={}", cfg.site_url, src, start + k)));
+        }
+        body.push_str("</div>");
+        if pages > 1 {
+            body.push_str(r#"<div class="pager">"#);
+            if p > 0 {
+                let prev = if p == 1 { "index.html".to_string() } else { format!("p{}.html", p) };
+                body.push_str(&format!(r#"<a href="{}">← 上一页</a>"#, prev));
+            }
+            body.push_str(&format!("<span style=\"padding:8px 0;color:#5f6368\">第 {}/{} 页</span>", p + 1, pages));
+            if p + 1 < pages { body.push_str(&format!(r#"<a href="p{}.html">下一页 →</a>"#, p + 2)); }
+            body.push_str("</div>");
+        }
+        let name = if p == 0 { "index.html".to_string() } else { format!("p{}.html", p + 1) };
+        fs::write(dir.join(name), page_shell(cfg, title, active, crumbs, &body))?;
+    }
+    Ok(())
+}
+
+fn write_month(cfg: &Config, media: &[Media], y: &str, mo: &str, ids: &[usize]) -> Result<()> {
+    write_collection(cfg, media, ids, &format!("t/{}/{}", y, mo),
+                     &format!("{}年{}月", y, mo), "/t/", &format!("t/{}/{}", y, mo),
+                     &[("相册".into(), "/".into()), ("时间线".into(), "/t/".into()),
+                       (format!("{}年", y), format!("/t/{}/", y)),
+                       (format!("{}月", mo), String::new())])
+}
+
+fn write_viewer(cfg: &Config) -> Result<()> {
+    let html = format!(r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>查看 · 相册</title>
+<link rel="stylesheet" href="{site}/assets/app.css?v={ver}"></head><body>
+<div class="vw" id="viewer">
+  <div class="bar"><a href="javascript:history.back()">← 返回</a>
+    <a href="{site}/" style="color:#9aa0a6">相册</a>
+    <span style="color:#9aa0a6;font-size:12px;margin-left:auto">← → 切换 · Esc 返回</span></div>
+  <div class="stage" id="vstage"></div>
+  <div class="info" id="vinfo"></div>
+  <div class="acts" id="vacts"></div>
+  <div class="strip" id="vstrip"></div>
+  <div style="display:flex;gap:10px;justify-content:center;padding:10px">
+    <button class="btn" id="vprev">‹ 上一张</button>
+    <button class="btn" id="vnext">下一张 ›</button>
+  </div>
+</div>
+<script>window.SITE="{site}";</script>
+<script src="{site}/assets/app.js?v={ver}"></script>
+</body></html>"#, site = cfg.site_url, ver = ASSET_VER);
+    fs::write(Path::new(&cfg.site_dir).join("viewer.html"), html)?;
+    Ok(())
+}
+
+/// 「合集」：按照片源（顶层目录）归类，例如 LUO / video / iCloud / 二宝足球
+fn write_sources(cfg: &Config, media: &[Media]) -> Result<()> {
+    let mut by_src: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, m) in media.iter().enumerate() {
+        by_src.entry(m.source.clone()).or_default().push(i);
+    }
+    let mut groups: Vec<(String, Vec<usize>)> = by_src.into_iter().collect();
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+
+    let mut body = String::from("<h1>合集</h1>");
+    body.push_str(&format!(r#"<p style="color:#5f6368;margin:0 0 14px">{} 个来源</p><div class="grid">"#, groups.len()));
+    for (srcname, ids) in &groups {
+        let key = util::slug(srcname);
+        let cover = &media[ids[0]];
+        body.push_str(&format!(
+            r#"<a class="cardplace" href="{}/c/{}/"><img loading="lazy" src="{}"><b>{} · {}</b></a>"#,
+            cfg.site_url, key, thumb_url(cfg, &cover.key, 320),
+            util::html_escape(srcname), ids.len()));
+    }
+    body.push_str("</div>");
+    fs::write(Path::new(&cfg.site_dir).join("c/index.html"),
+              page_shell(cfg, "合集", "/c/", &[("相册".into(), "/".into()), ("合集".into(), String::new())], &body))?;
+
+    for (srcname, ids) in &groups {
+        let key = util::slug(srcname);
+        write_collection(cfg, media, ids, &format!("c/{}", key), srcname, "/c/", &format!("c/{}", key),
+                         &[("相册".into(), "/".into()), ("合集".into(), "/c/".into()),
+                           (srcname.clone(), String::new())])?;
+    }
+    Ok(())
+}
+
+fn write_places(cfg: &Config, media: &[Media], _years: &BTreeMap<String, BTreeMap<String, Vec<usize>>>) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir);
+
+    // 按城市分组
+    let mut by_city: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, m) in media.iter().enumerate() {
+        if let Some(c) = m.city.as_deref() {
+            if !c.is_empty() { by_city.entry(c.to_string()).or_default().push(i); }
+        }
+    }
+    let mut groups: Vec<(String, Vec<usize>)> = by_city.into_iter().collect();
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+
+    let mut places = String::from("<h1>地点</h1>");
+    if groups.is_empty() {
+        places.push_str(r#"<div class="empty">没有带 GPS 的照片。地点来自照片 EXIF 中的 GPS 坐标 + 离线城市库。</div>"#);
+    } else {
+        places.push_str(&format!(r#"<p style="color:#5f6368;margin:0 0 14px">{} 个城市/地区</p><div class="grid">"#, groups.len()));
+        for (city, ids) in &groups {
+            let key = util::slug(city);
+            let cover = &media[ids[0]];
+            places.push_str(&format!(
+                r#"<a class="cardplace" href="{}/p/{}/"><img loading="lazy" src="{}"><b>{} · {}</b></a>"#,
+                cfg.site_url, key, thumb_url(cfg, &cover.key, 320), util::html_escape(city), ids.len()));
+        }
+        places.push_str("</div>");
+        for (city, ids) in &groups {
+            let key = util::slug(city);
+            write_collection(cfg, media, ids, &format!("p/{}", key), city, "/p/", &format!("p/{}", key),
+                             &[("相册".into(), "/".into()), ("地点".into(), "/p/".into()),
+                               (city.clone(), String::new())])?;
+        }
+    }
+    fs::write(dir.join("p/index.html"), page_shell(cfg, "地点", "/p/",
+        &[("相册".into(), "/".into()), ("地点".into(), String::new())], &places))?;
+
+    let people = r#"<h1>人物</h1><div class="empty">人物识别将在 P4 阶段（本机 Vision 人脸聚类）生成</div>"#;
+    fs::write(dir.join("f/index.html"), page_shell(cfg, "人物", "/f/",
+        &[("相册".into(), "/".into()), ("人物".into(), String::new())], people))?;
+
+    let scenes = r#"<h1>场景</h1><div class="empty">场景分类将在 P3 阶段（Vision 图像分类）生成</div>"#;
+    fs::write(dir.join("s/index.html"), page_shell(cfg, "场景", "/s/",
+        &[("相册".into(), "/".into()), ("场景".into(), String::new())], scenes))?;
+
+    let starred = r#"<h1>收藏</h1><div class="empty">收藏功能在 P5 阶段提供（cache/overrides.json 标记）</div>"#;
+    fs::write(dir.join("starred/index.html"), page_shell(cfg, "收藏", "/starred/",
+        &[("相册".into(), "/".into()), ("收藏".into(), String::new())], starred))?;
+    Ok(())
+}
+
+fn write_search(cfg: &Config, media: &[Media]) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join("search");
+    fs::create_dir_all(&dir)?;
+    let items: Vec<String> = media.iter().map(|m| {
+        let (y, mo) = split_time(m.taken_at.as_deref());
+        format!(r#"{{"y":"{}","m":"{}","d":"{}","n":"{}","t":"{}","k":"{}","c":"{}"}}"#,
+                y, mo, util::json_escape(&date_label(m)),
+                util::json_escape(&m.name), m.key,
+                if m.kind == "video" { "v" } else { "i" },
+                util::json_escape(m.city.as_deref().unwrap_or("")))
+    }).collect();
+    fs::write(Path::new(&cfg.site_dir).join("assets/search.json"),
+              format!(r#"{{"items":[{}]}}"#, items.join(",")))?;
+
+    let body = r#"<h1>搜索</h1>
+<div class="chips">
+  <span class="chip" data-f="k:v">只看视频</span>
+  <span class="chip" data-f="y:2020">2020 年</span>
+  <span class="chip" data-f="y:2016">2016 年</span>
+</div>
+<p style="color:#5f6368;margin:0 0 12px">结果：<b id="cnt">-</b></p>
+<div class="grid" id="results"></div>"#;
+    fs::write(dir.join("index.html"), page_shell(cfg, "搜索", "",
+        &[("相册".into(), "/".into()), ("搜索".into(), String::new())], body))?;
+    Ok(())
+}

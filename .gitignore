@@ -1,0 +1,12 @@
+# Build output
+/target
+# Generated site / caches / logs
+/site
+/site-test
+/cache
+/cache-test
+/logs
+# Local databases
+*.db
+# OS junk
+.DS_Store
