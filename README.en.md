@@ -124,6 +124,7 @@ src/
 - `pname.cgi`: reads/writes `person_names.jsonl` (`{"id":1,"name":"Alex"}`, overwrite by id); the `/f/` page prompts for a name and POSTs it; `render` pulls it over loopback to override `persons.name`.
 - Relationship graph `/r/`: `render` aggregates `faces` per `media_id` and counts co-occurrence of person pairs (deduped per photo, so no self-loops), writing `site/r/graph.json` (nodes + weighted edges).
 - The page draws a canvas force-directed graph (node size ∝ photo count, edge width ∝ co-occurrence), with zoom / pan / drag / search / reset; clicking a person opens `/f/<id>/`.
+- Every avatar has a checkbox at its top-right: checking it keeps only that person and everyone directly/indirectly connected (connected component; multi-select, click again to clear, reset clears all).
 - Clicking an edge prompts for a free-text relation (undirected, e.g. "parent-child", "friends") and `rel.cgi` writes `person_relations.jsonl` (`{"a":1,"b":3,"rel":"family"}`, `a<b`, overwrite per pair, empty text deletes).
 - `rel.cgi` only accepts `{"a":<int>,"b":<int>,"rel":"<text>"}` with `a<b`; it removes the old row for the pair before appending and uses `mktemp` + atomic `mv`.
 

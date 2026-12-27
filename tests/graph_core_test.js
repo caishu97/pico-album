@@ -23,3 +23,11 @@ test('pickEdge: 容差内选最近边，否则 -1', () => {
   assert.equal(A.pickEdge(edges, pos, 50, 4, 8), 0);
   assert.equal(A.pickEdge(edges, pos, 50, 50, 8), -1);
 });
+
+test('reachable: 直接+间接关联；孤立点只含自己；空选返回空', () => {
+  const edges = [{a:1,b:2},{a:2,b:3},{a:4,b:5}];
+  assert.deepEqual([...A.reachable([1], edges)].sort(), [1,2,3]);
+  assert.deepEqual([...A.reachable([4], edges)].sort(), [4,5]);
+  assert.deepEqual([...A.reachable([6], edges)].sort(), [6]);
+  assert.deepEqual([...A.reachable([], edges)].sort(), []);
+});

@@ -10,7 +10,7 @@ use std::path::Path;
 
 const PER_PAGE: usize = 500;
 /// 静态资源版本号：改 app.js/app.css 后 +1，强制浏览器重新拉取
-const ASSET_VER: &str = "12";
+const ASSET_VER: &str = "13";
 
 pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     let media = db::all_media(conn)?;
@@ -706,7 +706,7 @@ fn write_relations(cfg: &Config, conn: &Connection,
               format!(r#"{{"nodes":[{}],"edges":[{}]}}"#, nodes_json.join(","), edges_json.join(",")))?;
 
     let body = r#"<h1>人物关系图</h1>
-<p class="relhint">线条越粗 = 同框照片越多。点一条线标注关系（如「父女」「朋友」）；点人物看 ta 的照片。</p>
+<p class="relhint">线条越粗 = 同框照片越多。点一条线标注关系（如「父女」「朋友」）；点人物看 ta 的照片；勾头像右上角的小方块 → 只看 ta 和直接/间接关联的人（可多选）。</p>
 <div class="relbar">
   <label>最少同图 <input id="relmin" type="range" min="1" max="10" value="2"><b id="relminv">2</b></label>
   <input id="relq" placeholder="找人…">

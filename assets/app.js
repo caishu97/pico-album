@@ -42,7 +42,22 @@ const AnnotCore = (() => {
     }
     return best;
   }
-  return { validateUser, plus1Toggle, fmtTime, relKey, parseRels, segDist, pickEdge };
+  function reachable(start, edges) {
+    const adj = {};
+    (edges || []).forEach(e => {
+      (adj[e.a] = adj[e.a] || []).push(e.b);
+      (adj[e.b] = adj[e.b] || []).push(e.a);
+    });
+    const seen = new Set(), q = (start || []).map(Number);
+    while (q.length) {
+      const id = q.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      (adj[id] || []).forEach(n => { if (!seen.has(n)) q.push(n); });
+    }
+    return seen;
+  }
+  return { validateUser, plus1Toggle, fmtTime, relKey, parseRels, segDist, pickEdge, reachable };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
 
@@ -320,10 +335,20 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     const minVEl = document.getElementById('relminv');
     const qEl = document.getElementById('relq');
     const resetEl = document.getElementById('relreset');
-    const S = { nodes: [], edges: [], rels: {}, min: 2, scale: 1, tx: 0, ty: 0, q: '', drag: null, W: 800, H: 500 };
+    const S = { nodes: [], edges: [], rels: {}, sel: new Set(), min: 2, scale: 1, tx: 0, ty: 0, q: '', drag: null, W: 800, H: 500 };
     let pos = {};
     if (minEl) S.min = +minEl.value || 2;
     const visible = () => S.edges.filter(e => e.c >= S.min);
+    function activeSet() {
+      if (!S.sel.size) return null;
+      return AnnotCore.reachable(Array.from(S.sel), visible());
+    }
+    function activeEdges() {
+      const act = activeSet();
+      const es = visible();
+      return act ? es.filter(e => act.has(e.a) && act.has(e.b)) : es;
+    }
+    const activeNodes = (act) => act ? S.nodes.filter(n => act.has(n.id)) : S.nodes;
 
     function size() {
       S.W = (relc.parentElement && relc.parentElement.clientWidth) || 800;
@@ -345,7 +370,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       S.nodes.forEach(nd => { pos[nd.id] = nd; });
     }
     function simulate(steps) {
-      const nds = S.nodes, es = visible();
+      const act = activeSet();
+      const nds = activeNodes(act), es = activeEdges();
       const cx = S.W / 2, cy = S.H / 2;
       const rep = 0.10 * Math.min(S.W, S.H), L0 = 70;
       const pad = (a) => a.r + 4;
@@ -392,7 +418,9 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       g.scale(S.scale, S.scale);
       const q = S.q.trim();
       const match = (nd) => !q || nd.name.indexOf(q) >= 0;
-      const es = visible();
+      const act = activeSet();
+      const es = activeEdges();
+      const nds = activeNodes(act);
       for (const e of es) {
         const a = pos[e.a], b = pos[e.b];
         if (!a || !b) continue;
@@ -411,7 +439,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
           g.fillText(rel, mx, my);
         }
       }
-      for (const nd of S.nodes) {
+      const bh = 8 / S.scale;
+      for (const nd of nds) {
         const on = match(nd);
         g.globalAlpha = (q && !on) ? 0.12 : 1;
         g.save();
@@ -431,18 +460,38 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
         g.strokeText(nd.name, nd.x, nd.y + nd.r + 2);
         g.fillStyle = '#202124';
         g.fillText(nd.name, nd.x, nd.y + nd.r + 2);
+        // 勾选框（只看 ta 的直接/间接关联）
+        const bx = nd.x + nd.r * 0.72, by = nd.y - nd.r * 0.72;
+        const checked = S.sel.has(nd.id);
+        g.globalAlpha = 1;
+        g.fillStyle = checked ? '#1a73e8' : '#fff';
+        g.strokeStyle = '#5f6368';
+        g.lineWidth = 1.5 / S.scale;
+        g.beginPath(); g.rect(bx - bh, by - bh, bh * 2, bh * 2); g.fill(); g.stroke();
+        if (checked) {
+          g.strokeStyle = '#fff';
+          g.lineWidth = 2 / S.scale;
+          g.beginPath();
+          g.moveTo(bx - bh * 0.5, by + bh * 0.05);
+          g.lineTo(bx - bh * 0.1, by + bh * 0.45);
+          g.lineTo(bx + bh * 0.55, by - bh * 0.45);
+          g.stroke();
+        }
       }
       g.restore();
       g.globalAlpha = 1;
-      if (statEl) statEl.textContent = `${S.nodes.length} 人 · ${es.length} 条线`;
+      if (statEl) statEl.textContent = `${nds.length} 人 · ${es.length} 条线` + (S.sel.size ? '（已筛选）' : '');
     }
     function fit() {
       if (!S.nodes.length) return;
-      let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
-      for (const nd of S.nodes) {
+      const act = activeSet();
+      let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9, any = false;
+      for (const nd of activeNodes(act)) {
+        any = true;
         x1 = Math.min(x1, nd.x - nd.r); y1 = Math.min(y1, nd.y - nd.r);
         x2 = Math.max(x2, nd.x + nd.r); y2 = Math.max(y2, nd.y + nd.r + 18);
       }
+      if (!any) return;
       const pad = 24;
       const k = Math.min((S.W - pad * 2) / Math.max(1, x2 - x1), (S.H - pad * 2) / Math.max(1, y2 - y1));
       S.scale = Math.max(0.3, Math.min(1.5, k));
@@ -476,8 +525,22 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     if (zin) zin.addEventListener('click', () => zoomAt(S.W / 2, S.H / 2, 1.25));
     if (zout) zout.addEventListener('click', () => zoomAt(S.W / 2, S.H / 2, 0.8));
 
+    function hitCheckbox(x, y) {
+      const h = 9 / S.scale;
+      for (const nd of activeNodes(activeSet())) {
+        const bx = nd.x + nd.r * 0.72, by = nd.y - nd.r * 0.72;
+        if (Math.abs(x - bx) <= h && Math.abs(y - by) <= h) return nd;
+      }
+      return null;
+    }
+    function toggleSel(id) {
+      if (S.sel.has(id)) S.sel.delete(id); else S.sel.add(id);
+      simulate(120); fit(); draw();
+    }
     relc.addEventListener('mousedown', (e) => {
       const p = toWorld(e.clientX, e.clientY);
+      const cb = hitCheckbox(p.x, p.y);
+      if (cb) { toggleSel(cb.id); return; }
       const nd = hitNode(p.x, p.y);
       if (nd) S.drag = { node: nd, moved: false, ox: p.x - nd.x, oy: p.y - nd.y, sx: e.clientX, sy: e.clientY };
       else S.drag = { pan: true, moved: false, tx: S.tx, ty: S.ty, sx: e.clientX, sy: e.clientY };
@@ -500,7 +563,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       if (!d || d.moved) return;
       if (d.node) { location.href = `${SITE}/f/${d.node.id}/`; return; }
       const p = toWorld(e.clientX, e.clientY);
-      const es = visible();
+      const es = activeEdges();
       const idx = AnnotCore.pickEdge(es, pos, p.x, p.y, 8 / S.scale);
       if (idx < 0) return;
       const ed = es[idx];
@@ -521,7 +584,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       simulate(300); fit(); draw();
     });
     if (qEl) qEl.addEventListener('input', () => { S.q = qEl.value || ''; draw(); });
-    if (resetEl) resetEl.addEventListener('click', () => { initPos(); simulate(300); fit(); draw(); });
+    if (resetEl) resetEl.addEventListener('click', () => { S.sel.clear(); initPos(); simulate(300); fit(); draw(); });
 
     Promise.all([
       fetch(`${SITE}/r/graph.json`).then(r => r.json()),
