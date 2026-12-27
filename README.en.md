@@ -67,6 +67,8 @@ Subcommands of the Rust binary (each can run alone and resume):
 
 > SQLite is used **only at build time** and never ships. A media key is the first 8 bytes of `sha256(source/relative-path)` → 16 hex chars: stable and consistent across machines.
 
+> Face detection and clustering are not Rust subcommands: they are standalone Python scripts in `scripts/faces/` that read `cache/album.db` and the 1280 thumbnails and write back to the `faces` / `persons` tables (see §5).
+
 ## 4. Modules
 
 ```
@@ -112,6 +114,19 @@ src/
 - Vanilla JS, no framework. Images use thumbnail → original fallback; videos prefer the web version. Arrow keys ← → navigate, Esc goes back.
 - List pages filter in the browser only (the index is baked into JSON at build time).
 
+**Face detection / clustering / merging (`scripts/faces/`, Python)**
+- `detect.py`: insightface `buffalo_l` (SCRFD `det_10g` + ArcFace `w600k_r50`) over the 1280 thumbnails; stores each face's 512-dim embedding in the `faces` table (`face_done` tracks processed keys, so it resumes).
+- `cluster.py`: normalise embeddings → cosine similarity graph at a threshold (chunked matmul) → connected components = one person; writes `persons` ordered by photo count and saves a 200×200 cover crop to `site/faces/<id>.jpg`.
+- `merge.py`: merges same-name (or `--pairs` explicit) persons into one: rewrites `faces.person_id`, recomputes counts/cover, drops the old rows. Re-running clustering changes person ids, so name/merge after the final clustering run.
+- Pages: `/f/` people wall (avatar + count + "✏️ 标注" button) and `/f/<id>/` all photos of that person; the viewer shows a "👤 人物" chip on photos.
+
+**Person naming and the relationship graph (`pname.cgi` / `rel.cgi`)**
+- `pname.cgi`: reads/writes `person_names.jsonl` (`{"id":1,"name":"Alex"}`, overwrite by id); the `/f/` page prompts for a name and POSTs it; `render` pulls it over loopback to override `persons.name`.
+- Relationship graph `/r/`: `render` aggregates `faces` per `media_id` and counts co-occurrence of person pairs (deduped per photo, so no self-loops), writing `site/r/graph.json` (nodes + weighted edges).
+- The page draws a canvas force-directed graph (node size ∝ photo count, edge width ∝ co-occurrence), with zoom / pan / drag / search / reset; clicking a person opens `/f/<id>/`.
+- Clicking an edge prompts for a free-text relation (undirected, e.g. "parent-child", "friends") and `rel.cgi` writes `person_relations.jsonl` (`{"a":1,"b":3,"rel":"family"}`, `a<b`, overwrite per pair, empty text deletes).
+- `rel.cgi` only accepts `{"a":<int>,"b":<int>,"rel":"<text>"}` with `a<b`; it removes the old row for the pair before appending and uses `mktemp` + atomic `mv`.
+
 ## 6. User Annotation System
 
 A pure-static site's biggest problem is that it "can't write". PicoAlbum solves it with **a tiny CGI + an append-style JSONL file**, keeping browsing fully read-only.
@@ -130,6 +145,8 @@ A pure-static site's biggest problem is that it "can't write". PicoAlbum solves 
 - A **username is required** when annotating (any string); it is saved to `localStorage` on first entry and auto-filled afterwards.
 - Under a photo: `📝 author · time: content` + `👍 N (voters) [+1]`; if you already voted, it shows "Agreed (click to undo)".
 - User tags merge into the tag cloud / collections (render pulls `annotations.jsonl` over a local loopback and merges).
+
+> The same pattern powers `pname.cgi` (person naming, `person_names.jsonl`) and `rel.cgi` (person relations, `person_relations.jsonl`).
 
 **Hardening (because it is a publicly POST-able surface)**
 - `key` must be exactly **16 hex chars** (blocks `.*` / `&` / `/` injection that could wipe the store or write broken JSON).
@@ -180,6 +197,8 @@ cargo build --release
 ```bash
 node --test tests/annot_core_test.js      # frontend pure logic (username / +1 toggle / time formatting)
 sh        tests/annot_cgi_test.sh         # annotation CGI (ts injection / +1 preservation / injection & XSS guards)
+node --test tests/graph_core_test.js      # graph pure logic (rel key / relations parsing / point-to-segment distance / edge picking)
+sh        tests/rel_cgi_test.sh           # relation CGI (dedupe / delete / invalid input rejected)
 ```
 
 ## 9. Directory Layout
@@ -191,9 +210,11 @@ lightweight-album/
 ├── Cargo.toml / Cargo.lock
 ├── src/               Rust builder (11 modules)
 ├── assets/            app.js (viewer + annotations), app.css; leaflet.* is third-party (map, BSD-licensed)
-├── scripts/           caption/transcode helper scripts (proxy clips, batch re-encode, etc.)
+├── scripts/           caption/transcode helper scripts (proxy clips, batch re-encode, etc.); faces/ = face detect/cluster/merge scripts
 ├── annot.cgi          annotation read/write CGI (deploy next to the site root)
-└── tests/             annot_cgi_test.sh, annot_core_test.js
+├── pname.cgi          person naming CGI
+├── rel.cgi            person relation annotation CGI
+└── tests/             annot_cgi_test.sh, annot_core_test.js, rel_cgi_test.sh, graph_core_test.js
 ```
 
 > This directory is a **sanitized snapshot**: paths, IPs and accounts have been replaced with placeholders (`/mnt/nas`, `nas.local`, example names). `assets/leaflet.*` is a third-party open-source library, bundled under its own license.

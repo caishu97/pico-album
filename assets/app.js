@@ -13,7 +13,36 @@ const AnnotCore = (() => {
     const m = String(ts || '').match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
     return m ? `${m[1]}-${m[2]}-${m[3]} ${m[4]}:${m[5]}` : '';
   }
-  return { validateUser, plus1Toggle, fmtTime };
+  function relKey(a, b) { a = +a; b = +b; return a < b ? `${a},${b}` : `${b},${a}`; }
+  function parseRels(txt) {
+    const out = {};
+    String(txt || '').split('\n').forEach(l => {
+      l = l.trim(); if (!l) return;
+      try {
+        const o = JSON.parse(l);
+        if (o && o.a != null && o.b != null && o.rel) out[relKey(o.a, o.b)] = String(o.rel);
+      } catch (e) {}
+    });
+    return out;
+  }
+  function segDist(px, py, ax, ay, bx, by) {
+    const dx = bx - ax, dy = by - ay;
+    const L2 = dx * dx + dy * dy;
+    let t = L2 ? ((px - ax) * dx + (py - ay) * dy) / L2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+  }
+  function pickEdge(edges, pos, x, y, tol) {
+    let best = -1, bd = tol;
+    for (let i = 0; i < edges.length; i++) {
+      const e = edges[i], A = pos[e.a], B = pos[e.b];
+      if (!A || !B) continue;
+      const d = segDist(x, y, A.x, A.y, B.x, B.y);
+      if (d <= bd) { bd = d; best = i; }
+    }
+    return best;
+  }
+  return { validateUser, plus1Toggle, fmtTime, relKey, parseRels, segDist, pickEdge };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
 
@@ -108,6 +137,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       }
       if (an && an.t && an.t.length) parts.push(`<span class="vtags">${an.t.map(t => `<a class="tagchip user" href="${SITE}/tags/${encodeURIComponent(t)}/">👤 ${esc(t)}</a>`).join('')}</span>`);
       if (it.tg && it.tg.length) parts.push(`<span class="vtags">${it.tg.map(t => `<a class="tagchip" href="${SITE}/tags/${encodeURIComponent(t)}/">${esc(t)}</a>`).join('')}</span>`);
+      if (it.pp && it.pp.length) parts.push(`<span class="vtags">${it.pp.map(p => `<a class="tagchip user" href="${SITE}/f/${p}/">👤 人物 ${p}</a>`).join('')}</span>`);
       info.innerHTML = parts.join('');
       acts.innerHTML =
         `<a class="act" target="_blank" href="${orig}">🔍 查看原图</a>` +
@@ -247,5 +277,268 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     chips.forEach(c => c.onclick = () => { c.classList.toggle('on'); render(); });
     document.querySelector('.search')?.addEventListener('submit', e => { e.preventDefault(); render(); });
     document.querySelector('.search input')?.addEventListener('input', render);
+  }
+
+  /* ---------------- 人物命名（/f/ 页） ---------------- */
+  const pgrid = document.querySelector('.pgrid');
+  if (pgrid) {
+    const applyPNames = (txt) => {
+      const map = {};
+      String(txt || '').split('\n').forEach(l => {
+        l = l.trim(); if (!l) return;
+        try { const o = JSON.parse(l); if (o && o.id != null && o.name) map[String(o.id)] = o.name; } catch (e) {}
+      });
+      pgrid.querySelectorAll('.person').forEach(el => {
+        const b = el.querySelector('.pn');
+        if (b && map[el.dataset.pid]) b.textContent = map[el.dataset.pid];
+      });
+    };
+    fetch(`${SITE}/pname.cgi`).then(r => r.text()).then(applyPNames).catch(() => {});
+    pgrid.addEventListener('click', e => {
+      const btn = e.target && e.target.closest ? e.target.closest('.pnbtn') : null;
+      if (!btn) return;
+      e.preventDefault();
+      const pid = btn.dataset.pid;
+      const el = btn.closest('.person');
+      const b = el ? el.querySelector('.pn') : null;
+      const cur = b ? b.textContent.trim() : '';
+      const nm = prompt('这个人是谁？（输入名字）', cur.startsWith('人物 ') ? '' : cur);
+      if (nm === null) return;
+      fetch(`${SITE}/pname.cgi`, { method: 'POST', body: JSON.stringify({ id: Number(pid), name: nm.trim() }) })
+        .then(r => r.text()).then(txt => { applyPNames(txt); if (b && nm.trim()) b.textContent = nm.trim(); })
+        .catch(() => alert('保存失败，请重试'));
+    });
+  }
+
+  /* ---------------- 人物关系图（/r/ 页） ---------------- */
+  const relc = document.getElementById('relcanvas');
+  if (relc) {
+    const ctx = relc.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const statEl = document.getElementById('relstat');
+    const minEl = document.getElementById('relmin');
+    const minVEl = document.getElementById('relminv');
+    const qEl = document.getElementById('relq');
+    const resetEl = document.getElementById('relreset');
+    const S = { nodes: [], edges: [], rels: {}, min: 2, scale: 1, tx: 0, ty: 0, q: '', drag: null, W: 800, H: 500 };
+    let pos = {};
+    if (minEl) S.min = +minEl.value || 2;
+    const visible = () => S.edges.filter(e => e.c >= S.min);
+
+    function size() {
+      S.W = (relc.parentElement && relc.parentElement.clientWidth) || 800;
+      S.H = Math.max(420, window.innerHeight - 280);
+      relc.width = Math.round(S.W * dpr);
+      relc.height = Math.round(S.H * dpr);
+      relc.style.height = S.H + 'px';
+    }
+    function initPos() {
+      const n = S.nodes.length || 1;
+      const R = 0.42 * Math.min(S.W, S.H);
+      S.nodes.forEach((nd, i) => {
+        const a = 2 * Math.PI * i / n;
+        nd.x = S.W / 2 + R * Math.cos(a);
+        nd.y = S.H / 2 + R * Math.sin(a);
+        nd.vx = 0; nd.vy = 0; nd.fixed = false;
+      });
+      pos = {};
+      S.nodes.forEach(nd => { pos[nd.id] = nd; });
+    }
+    function simulate(steps) {
+      const nds = S.nodes, es = visible();
+      const cx = S.W / 2, cy = S.H / 2;
+      const rep = 0.10 * Math.min(S.W, S.H), L0 = 70;
+      const pad = (a) => a.r + 4;
+      for (let s = 0; s < steps; s++) {
+        for (let i = 0; i < nds.length; i++) {
+          const a = nds[i];
+          for (let j = i + 1; j < nds.length; j++) {
+            const b = nds[j];
+            let dx = a.x - b.x, dy = a.y - b.y;
+            let d2 = dx * dx + dy * dy;
+            if (d2 < 1) { dx = Math.random() - 0.5; dy = Math.random() - 0.5; d2 = 1; }
+            const d = Math.sqrt(d2), f = rep * rep / d2;
+            const fx = dx / d * f, fy = dy / d * f;
+            a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+          }
+        }
+        for (const e of es) {
+          const a = pos[e.a], b = pos[e.b];
+          if (!a || !b) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const d = Math.sqrt(dx * dx + dy * dy) || 1;
+          const f = (d - L0) * 0.02;
+          const fx = dx / d * f, fy = dy / d * f;
+          a.vx += fx; a.vy += fy; b.vx -= fx; b.vy -= fy;
+        }
+        for (const a of nds) {
+          a.vx += (cx - a.x) * 0.01;
+          a.vy += (cy - a.y) * 0.01;
+          a.vx *= 0.8; a.vy *= 0.8;
+          if (a.fixed) { a.vx = 0; a.vy = 0; continue; }
+          const sp = Math.hypot(a.vx, a.vy);
+          if (sp > 8) { a.vx = a.vx / sp * 8; a.vy = a.vy / sp * 8; }
+          a.x = Math.max(pad(a), Math.min(S.W - pad(a), a.x + a.vx));
+          a.y = Math.max(pad(a), Math.min(S.H - pad(a), a.y + a.vy));
+        }
+      }
+    }
+    function draw() {
+      const g = ctx;
+      g.setTransform(dpr, 0, 0, dpr, 0, 0);
+      g.clearRect(0, 0, S.W, S.H);
+      g.save();
+      g.translate(S.tx, S.ty);
+      g.scale(S.scale, S.scale);
+      const q = S.q.trim();
+      const match = (nd) => !q || nd.name.indexOf(q) >= 0;
+      const es = visible();
+      for (const e of es) {
+        const a = pos[e.a], b = pos[e.b];
+        if (!a || !b) continue;
+        g.globalAlpha = (q && !(match(a) || match(b))) ? 0.1 : 1;
+        g.strokeStyle = '#c8cdd2';
+        g.lineWidth = 1 + 2 * Math.log10(e.c);
+        g.beginPath(); g.moveTo(a.x, a.y); g.lineTo(b.x, b.y); g.stroke();
+        const rel = S.rels[AnnotCore.relKey(e.a, e.b)];
+        if (rel) {
+          const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+          g.font = '12px system-ui,sans-serif';
+          g.textAlign = 'center'; g.textBaseline = 'middle';
+          g.lineWidth = 3; g.strokeStyle = '#fff';
+          g.strokeText(rel, mx, my);
+          g.fillStyle = '#202124';
+          g.fillText(rel, mx, my);
+        }
+      }
+      for (const nd of S.nodes) {
+        const on = match(nd);
+        g.globalAlpha = (q && !on) ? 0.12 : 1;
+        g.save();
+        g.beginPath(); g.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+        g.fillStyle = '#e8eaed'; g.fill();
+        g.clip();
+        if (nd.img && nd.img.complete && nd.img.naturalWidth) {
+          g.drawImage(nd.img, nd.x - nd.r, nd.y - nd.r, nd.r * 2, nd.r * 2);
+        }
+        g.restore();
+        g.beginPath(); g.arc(nd.x, nd.y, nd.r, 0, Math.PI * 2);
+        g.strokeStyle = (q && on) ? '#1a73e8' : '#fff';
+        g.lineWidth = 2; g.stroke();
+        g.font = '12px system-ui,sans-serif';
+        g.textAlign = 'center'; g.textBaseline = 'top';
+        g.lineWidth = 3; g.strokeStyle = 'rgba(255,255,255,.9)';
+        g.strokeText(nd.name, nd.x, nd.y + nd.r + 2);
+        g.fillStyle = '#202124';
+        g.fillText(nd.name, nd.x, nd.y + nd.r + 2);
+      }
+      g.restore();
+      g.globalAlpha = 1;
+      if (statEl) statEl.textContent = `${S.nodes.length} 人 · ${es.length} 条线`;
+    }
+    function fit() {
+      if (!S.nodes.length) return;
+      let x1 = 1e9, y1 = 1e9, x2 = -1e9, y2 = -1e9;
+      for (const nd of S.nodes) {
+        x1 = Math.min(x1, nd.x - nd.r); y1 = Math.min(y1, nd.y - nd.r);
+        x2 = Math.max(x2, nd.x + nd.r); y2 = Math.max(y2, nd.y + nd.r + 18);
+      }
+      const pad = 24;
+      const k = Math.min((S.W - pad * 2) / Math.max(1, x2 - x1), (S.H - pad * 2) / Math.max(1, y2 - y1));
+      S.scale = Math.max(0.3, Math.min(1.5, k));
+      S.tx = (S.W - (x2 - x1) * S.scale) / 2 - x1 * S.scale;
+      S.ty = (S.H - (y2 - y1) * S.scale) / 2 - y1 * S.scale;
+    }
+    function toWorld(cx, cy) {
+      const r = relc.getBoundingClientRect();
+      return { x: (cx - r.left - S.tx) / S.scale, y: (cy - r.top - S.ty) / S.scale };
+    }
+    function hitNode(x, y) {
+      for (const nd of S.nodes) {
+        const rr = nd.r + 4 / S.scale;
+        if ((x - nd.x) * (x - nd.x) + (y - nd.y) * (y - nd.y) <= rr * rr) return nd;
+      }
+      return null;
+    }
+
+    function zoomAt(mx, my, k) {
+      const wx = (mx - S.tx) / S.scale, wy = (my - S.ty) / S.scale;
+      S.scale = Math.max(0.3, Math.min(4, S.scale * k));
+      S.tx = mx - wx * S.scale; S.ty = my - wy * S.scale;
+      draw();
+    }
+    relc.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const r = relc.getBoundingClientRect();
+      zoomAt(e.clientX - r.left, e.clientY - r.top, e.deltaY < 0 ? 1.1 : 0.9);
+    }, { passive: false });
+    const zin = document.getElementById('relzin'), zout = document.getElementById('relzout');
+    if (zin) zin.addEventListener('click', () => zoomAt(S.W / 2, S.H / 2, 1.25));
+    if (zout) zout.addEventListener('click', () => zoomAt(S.W / 2, S.H / 2, 0.8));
+
+    relc.addEventListener('mousedown', (e) => {
+      const p = toWorld(e.clientX, e.clientY);
+      const nd = hitNode(p.x, p.y);
+      if (nd) S.drag = { node: nd, moved: false, ox: p.x - nd.x, oy: p.y - nd.y, sx: e.clientX, sy: e.clientY };
+      else S.drag = { pan: true, moved: false, tx: S.tx, ty: S.ty, sx: e.clientX, sy: e.clientY };
+    });
+    window.addEventListener('mousemove', (e) => {
+      const d = S.drag; if (!d) return;
+      if (Math.hypot(e.clientX - d.sx, e.clientY - d.sy) > 3) d.moved = true;
+      if (d.node) {
+        if (!d.moved) return;
+        const p = toWorld(e.clientX, e.clientY);
+        d.node.x = p.x - d.ox; d.node.y = p.y - d.oy; d.node.fixed = true;
+        draw();
+      } else if (d.pan && d.moved) {
+        S.tx = d.tx + (e.clientX - d.sx); S.ty = d.ty + (e.clientY - d.sy);
+        draw();
+      }
+    });
+    window.addEventListener('mouseup', (e) => {
+      const d = S.drag; S.drag = null;
+      if (!d || d.moved) return;
+      if (d.node) { location.href = `${SITE}/f/${d.node.id}/`; return; }
+      const p = toWorld(e.clientX, e.clientY);
+      const es = visible();
+      const idx = AnnotCore.pickEdge(es, pos, p.x, p.y, 8 / S.scale);
+      if (idx < 0) return;
+      const ed = es[idx];
+      const key = AnnotCore.relKey(ed.a, ed.b);
+      const nm = prompt('关系（如 父女 / 朋友），留空删除', S.rels[key] || '');
+      if (nm === null) return;
+      const body = JSON.stringify({ a: Math.min(ed.a, ed.b), b: Math.max(ed.a, ed.b), rel: nm.trim() });
+      fetch(`${SITE}/rel.cgi`, { method: 'POST', body })
+        .then(r => r.text())
+        .then(txt => { S.rels = AnnotCore.parseRels(txt); draw(); })
+        .catch(() => alert('保存失败'));
+    });
+
+    window.addEventListener('resize', () => { size(); draw(); });
+    if (minEl) minEl.addEventListener('input', () => {
+      S.min = +minEl.value || 1;
+      if (minVEl) minVEl.textContent = String(S.min);
+      simulate(300); fit(); draw();
+    });
+    if (qEl) qEl.addEventListener('input', () => { S.q = qEl.value || ''; draw(); });
+    if (resetEl) resetEl.addEventListener('click', () => { initPos(); simulate(300); fit(); draw(); });
+
+    Promise.all([
+      fetch(`${SITE}/r/graph.json`).then(r => r.json()),
+      fetch(`${SITE}/rel.cgi`).then(r => r.text()).catch(() => '')
+    ]).then(([g, relTxt]) => {
+      S.nodes = (g.nodes || []).map(n => ({
+        ...n, r: Math.min(34, 14 + 6 * Math.log10((n.photos || 0) + 1)), x: 0, y: 0, vx: 0, vy: 0, fixed: false
+      }));
+      S.edges = (g.edges || []).map(e => ({ a: e[0], b: e[1], c: e[2] }));
+      S.rels = AnnotCore.parseRels(relTxt);
+      S.nodes.forEach(nd => {
+        const img = new Image();
+        img.onload = () => draw();
+        img.src = `${SITE}/faces/${nd.id}.jpg`;
+        nd.img = img;
+      });
+      size(); initPos(); simulate(300); fit(); draw();
+    }).catch(() => { if (statEl) statEl.textContent = '加载失败'; });
   }
 })();

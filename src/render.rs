@@ -10,13 +10,14 @@ use std::path::Path;
 
 const PER_PAGE: usize = 500;
 /// 静态资源版本号：改 app.js/app.css 后 +1，强制浏览器重新拉取
-const ASSET_VER: &str = "9";
+const ASSET_VER: &str = "12";
 
 pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     let media = db::all_media(conn)?;
     let user_tags = build_user_tags(&media);
     if !user_tags.is_empty() { println!("用户标注标签: {} 条", user_tags.values().map(|v| v.len()).sum::<usize>()); }
     load_tagmap(conn, &user_tags);
+    load_personmap(conn);
     println!("渲染 {} 个媒体 → {}", media.len(), cfg.site_dir);
     let site = Path::new(&cfg.site_dir);
     fs::create_dir_all(site.join("assets"))?;
@@ -57,6 +58,9 @@ pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     write_tags(cfg, &media, conn, &user_tags)?;
     write_map(cfg, &media)?;
     write_places(cfg, &media, &years)?;
+    let pnames = build_person_names();
+    write_people(cfg, &media, conn, &pnames)?;
+    write_relations(cfg, conn, &pnames)?;
     write_sources(cfg, &media)?;
     write_search(cfg, &media)?;
     println!("渲染完成");
@@ -106,7 +110,7 @@ fn orig_url(cfg: &Config, m: &Media) -> String {
 fn page_shell(cfg: &Config, title: &str, active: &str, crumbs: &[(String, String)], body: &str) -> String {
     let nav = [
         ("/", "🖼", "照片"), ("/t/", "🕒", "时间线"), ("/c/", "📁", "合集"), ("/tags/", "☁️", "标签"), ("/p/", "📍", "地点"), ("/map/", "🗺", "地图"),
-        ("/f/", "👤", "人物"), ("/s/", "🏷", "场景"), ("/starred/", "⭐", "收藏"),
+        ("/f/", "👤", "人物"), ("/r/", "🕸", "关系"), ("/s/", "🏷", "场景"), ("/starred/", "⭐", "收藏"),
     ];
     let links = nav.iter().map(|(h, i, n)| {
         let cls = if *h == active { "on" } else { "" };
@@ -243,6 +247,20 @@ fn load_tagmap(conn: &Connection, user_tags: &std::collections::HashMap<i64, Vec
     TAGMAP.with(|t| *t.borrow_mut() = Some(map));
 }
 
+thread_local! {
+    static PPMAP: std::cell::RefCell<Option<std::collections::HashMap<i64, Vec<i64>>>> = std::cell::RefCell::new(None);
+}
+fn load_personmap(conn: &Connection) {
+    let mut map: std::collections::HashMap<i64, Vec<i64>> = std::collections::HashMap::new();
+    if let Ok(mut st) = conn.prepare("SELECT media_id, person_id FROM faces WHERE person_id IS NOT NULL") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (mid, pid) in rows.flatten() { map.entry(mid).or_default().push(pid); }
+        }
+    }
+    for v in map.values_mut() { v.sort(); v.dedup(); }
+    PPMAP.with(|t| *t.borrow_mut() = Some(map));
+}
+
 /// 从 NAS CGI 拉用户主动标注（jsonl：{key, note, tags}）；拉不到就空，查看器端仍实时显示
 fn build_user_tags(media: &[Media]) -> std::collections::HashMap<i64, Vec<String>> {
     let mut out: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
@@ -259,6 +277,25 @@ fn build_user_tags(media: &[Media]) -> std::collections::HashMap<i64, Vec<String
                     let e = out.entry(id).or_default();
                     for t in tags.iter().filter_map(|x| x.as_str()) { e.push(t.to_string()); }
                 }
+            }
+        }
+    }
+    out
+}
+
+/// 从 NAS CGI 拉人物命名（jsonl：{"id":1,"name":"小明"}）
+fn build_person_names() -> std::collections::HashMap<i64, String> {
+    let mut out: std::collections::HashMap<i64, String> = std::collections::HashMap::new();
+    let agent = ureq::AgentBuilder::new().timeout(std::time::Duration::from_millis(2000)).build();
+    let txt = match agent.get("http://127.0.0.1:18091/apps/photo/pname.cgi").call() {
+        Ok(r) => r.into_string().unwrap_or_default(),
+        Err(_) => return out,
+    };
+    for line in txt.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            if let (Some(id), Some(name)) = (v["id"].as_i64(), v["name"].as_str()) {
+                let n = name.trim();
+                if !n.is_empty() { out.insert(id, n.to_string()); }
             }
         }
     }
@@ -386,9 +423,11 @@ fn item_json(cfg: &Config, m: &Media) -> String {
     let cap = m.caption.as_deref().filter(|s| !s.is_empty()).unwrap_or("");
     let tg = TAGMAP.with(|t| t.borrow().as_ref().and_then(|mm| mm.get(&m.id).cloned()).unwrap_or_default());
     let tg_json = format!("[{}]", tg.iter().map(|t| format!("\"{}\"", util::json_escape(t))).collect::<Vec<_>>().join(","));
+    let pp = PPMAP.with(|t| t.borrow().as_ref().and_then(|mm| mm.get(&m.id).cloned()).unwrap_or_default());
+    let pp_json = format!("[{}]", pp.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(","));
     let px = match (m.width, m.height) { (Some(w), Some(h)) => format!("{}×{}", w, h), _ => String::new() };
     format!(
-        r#"{{"n":"{}","d":"{}","t":"{}","k":"{}",{}"o":"{}","c":"{}","cs":"{}","p":"{}","meta":"{}","dur":{},"px":"{}","sz":{},"cap":"{}","tg":{}}}"#,
+        r#"{{"n":"{}","d":"{}","t":"{}","k":"{}",{}"o":"{}","c":"{}","cs":"{}","p":"{}","meta":"{}","dur":{},"px":"{}","sz":{},"cap":"{}","tg":{},"pp":{}}}"#,
         util::json_escape(&m.name),
         util::json_escape(&date_label(m)),
         m.key,
@@ -404,6 +443,7 @@ fn item_json(cfg: &Config, m: &Media) -> String {
         m.bytes,
         util::json_escape(cap),
         tg_json,
+        pp_json,
     )
 }
 
@@ -546,10 +586,6 @@ fn write_places(cfg: &Config, media: &[Media], _years: &BTreeMap<String, BTreeMa
     fs::write(dir.join("p/index.html"), page_shell(cfg, "地点", "/p/",
         &[("相册".into(), "/".into()), ("地点".into(), String::new())], &places))?;
 
-    let people = r#"<h1>人物</h1><div class="empty">人物识别将在 P4 阶段（本机 Vision 人脸聚类）生成</div>"#;
-    fs::write(dir.join("f/index.html"), page_shell(cfg, "人物", "/f/",
-        &[("相册".into(), "/".into()), ("人物".into(), String::new())], people))?;
-
     let scenes = r#"<h1>场景</h1><div class="empty">场景分类将在 P3 阶段（Vision 图像分类）生成</div>"#;
     fs::write(dir.join("s/index.html"), page_shell(cfg, "场景", "/s/",
         &[("相册".into(), "/".into()), ("场景".into(), String::new())], scenes))?;
@@ -557,6 +593,129 @@ fn write_places(cfg: &Config, media: &[Media], _years: &BTreeMap<String, BTreeMa
     let starred = r#"<h1>收藏</h1><div class="empty">收藏功能在 P5 阶段提供（cache/overrides.json 标记）</div>"#;
     fs::write(dir.join("starred/index.html"), page_shell(cfg, "收藏", "/starred/",
         &[("相册".into(), "/".into()), ("收藏".into(), String::new())], starred))?;
+    Ok(())
+}
+
+/// 「人物」：人脸聚类结果（cache/album.db 的 persons + faces 表）
+fn write_people(cfg: &Config, media: &[Media], conn: &Connection,
+                names: &std::collections::HashMap<i64, String>) -> Result<()> {
+    use std::collections::HashMap;
+    let dir = Path::new(&cfg.site_dir).join("f");
+    fs::create_dir_all(&dir)?;
+
+    let mut idx_by_id: HashMap<i64, usize> = HashMap::with_capacity(media.len());
+    for (i, m) in media.iter().enumerate() {
+        idx_by_id.insert(m.id, i);
+    }
+
+    let mut persons: Vec<(i64, String, i64)> = Vec::new();
+    if let Ok(mut st) = conn.prepare("SELECT id, name, photos FROM persons ORDER BY photos DESC, id") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))) {
+            for r in rows.flatten() { persons.push(r); }
+        }
+    }
+
+    if persons.is_empty() {
+        let html = r#"<h1>人物</h1><div class="empty">人物识别结果尚未生成（先跑 scripts/faces/detect.py + cluster.py）</div>"#;
+        fs::write(dir.join("index.html"), page_shell(cfg, "人物", "/f/",
+            &[("相册".into(), "/".into()), ("人物".into(), String::new())], html))?;
+        return Ok(());
+    }
+
+    let mut cards = String::from("<h1>人物</h1>");
+    cards.push_str(&format!(
+        r#"<p style="color:#5f6368;margin:0 0 14px">{} 个人物 · 本机人脸识别聚类（按照片数排序）</p><div class="pgrid">"#,
+        persons.len()));
+
+    for (pid, dbname, _photos) in &persons {
+        let name = names.get(pid).cloned().unwrap_or_else(|| dbname.clone());
+        let mut ids: Vec<usize> = Vec::new();
+        if let Ok(mut st) = conn.prepare("SELECT DISTINCT media_id FROM faces WHERE person_id=?") {
+            if let Ok(rows) = st.query_map([pid], |r| r.get::<_, i64>(0)) {
+                for mid in rows.flatten() {
+                    if let Some(&i) = idx_by_id.get(&mid) { ids.push(i); }
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() { continue; }
+
+        cards.push_str(&format!(
+            r#"<div class="person" data-pid="{pid}"><a class="ph" href="{site}/f/{pid}/"><img loading="lazy" src="{site}/faces/{pid}.jpg" alt=""></a><b class="pn">{name}</b><br><span>{n} 张</span><br><a href="javascript:void(0)" class="pnbtn" data-pid="{pid}">✏️ 标注</a></div>"#,
+            site = cfg.site_url, pid = pid, name = util::html_escape(&name), n = ids.len()));
+
+        write_collection(cfg, media, &ids, &format!("f/{}", pid), &name, "/f/", &format!("f/{}", pid),
+                         &[("相册".into(), "/".into()), ("人物".into(), "/f/".into()),
+                           (name.clone(), String::new())])?;
+    }
+    cards.push_str("</div>");
+
+    fs::write(dir.join("index.html"), page_shell(cfg, "人物", "/f/",
+        &[("相册".into(), "/".into()), ("人物".into(), String::new())], &cards))?;
+    Ok(())
+}
+
+/// 「人物关系图」：同图共现（faces 按 media_id 聚合，人物两两计数）→ site/r/graph.json + site/r/index.html
+fn write_relations(cfg: &Config, conn: &Connection,
+                   names: &std::collections::HashMap<i64, String>) -> Result<()> {
+    use std::collections::HashMap;
+    let dir = Path::new(&cfg.site_dir).join("r");
+    fs::create_dir_all(&dir)?;
+
+    // 节点：persons（名字用 pname.cgi 覆盖名）
+    let mut nodes_json: Vec<String> = Vec::new();
+    if let Ok(mut st) = conn.prepare("SELECT id, name, photos, faces FROM persons ORDER BY photos DESC, id") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?,
+                                                   r.get::<_, i64>(2)?, r.get::<_, i64>(3)?))) {
+            for (id, dbname, photos, faces) in rows.flatten() {
+                let name = names.get(&id).cloned().unwrap_or(dbname);
+                nodes_json.push(format!(
+                    r#"{{"id":{},"name":"{}","photos":{},"faces":{}}}"#,
+                    id, util::json_escape(&name), photos, faces));
+            }
+        }
+    }
+
+    // 同图共现：每张 media 下出现的不同人物，两两计数（media 内已按 person_id 去重 → 不会自环）
+    let mut by_media: HashMap<i64, Vec<i64>> = HashMap::new();
+    if let Ok(mut st) = conn.prepare(
+        "SELECT media_id, person_id FROM faces WHERE person_id IS NOT NULL GROUP BY media_id, person_id") {
+        if let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (mid, pid) in rows.flatten() {
+                by_media.entry(mid).or_default().push(pid);
+            }
+        }
+    }
+    let mut pairs: HashMap<(i64, i64), i64> = HashMap::new();
+    for (_mid, mut ids) in by_media {
+        ids.sort();
+        ids.dedup();
+        if ids.len() < 2 { continue; }
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                *pairs.entry((ids[i], ids[j])).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut edges: Vec<(i64, i64, i64)> = pairs.into_iter().map(|((a, b), c)| (a, b, c)).collect();
+    edges.sort_by(|x, y| y.2.cmp(&x.2).then(x.0.cmp(&y.0)).then(x.1.cmp(&y.1)));
+    let edges_json: Vec<String> = edges.iter().map(|(a, b, c)| format!("[{},{},{}]", a, b, c)).collect();
+
+    fs::write(dir.join("graph.json"),
+              format!(r#"{{"nodes":[{}],"edges":[{}]}}"#, nodes_json.join(","), edges_json.join(",")))?;
+
+    let body = r#"<h1>人物关系图</h1>
+<p class="relhint">线条越粗 = 同框照片越多。点一条线标注关系（如「父女」「朋友」）；点人物看 ta 的照片。</p>
+<div class="relbar">
+  <label>最少同图 <input id="relmin" type="range" min="1" max="10" value="2"><b id="relminv">2</b></label>
+  <input id="relq" placeholder="找人…">
+  <button id="relreset" type="button">重置布局</button>
+  <span id="relstat"></span>
+</div>
+<div class="relwrap"><canvas id="relcanvas"></canvas><div class="relzoom"><button id="relzin" type="button" title="放大">＋</button><button id="relzout" type="button" title="缩小">－</button></div></div>"#;
+    fs::write(dir.join("index.html"), page_shell(cfg, "人物关系图", "/r/",
+        &[("相册".into(), "/".into()), ("人物关系图".into(), String::new())], body))?;
     Ok(())
 }
 

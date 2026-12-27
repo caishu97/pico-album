@@ -1,0 +1,25 @@
+const test = require('node:test');
+const assert = require('node:assert');
+const A = require('../assets/app.js');
+
+test('relKey: 规范化为 min,max', () => {
+  assert.equal(A.relKey(3, 1), '1,3');
+  assert.equal(A.relKey(1, 3), '1,3');
+});
+test('parseRels: 中文/引号 JSONL → map，坏行跳过', () => {
+  const m = A.parseRels('{"a":1,"b":3,"rel":"他说\\"你好\\""}\n{"a":2,"b":4,"rel":"父女"}\nbad\n{"a":5,"b":6,"rel":""}\n');
+  assert.equal(m['1,3'], '他说"你好"');
+  assert.equal(m['2,4'], '父女');
+  assert.equal(Object.keys(m).length, 2);
+});
+test('segDist: 点到线段（不是直线）距离', () => {
+  assert.equal(A.segDist(50, 3, 0, 0, 100, 0), 3);
+  assert.equal(A.segDist(50, 40, 0, 0, 100, 0), 40);
+  assert.equal(A.segDist(-10, 0, 0, 0, 100, 0), 10);
+});
+test('pickEdge: 容差内选最近边，否则 -1', () => {
+  const edges = [{a:1,b:2,c:5},{a:1,b:3,c:2}];
+  const pos = {1:{x:0,y:0},2:{x:100,y:0},3:{x:0,y:100}};
+  assert.equal(A.pickEdge(edges, pos, 50, 4, 8), 0);
+  assert.equal(A.pickEdge(edges, pos, 50, 50, 8), -1);
+});

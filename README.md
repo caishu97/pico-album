@@ -67,6 +67,8 @@ Rust 程序的子命令（每个都可单独跑、可续跑）：
 
 > SQLite 只在构建期用，**不进产物**。媒体 key 是 `sha256(源/相对路径)` 的前 8 字节 → 16 位十六进制，稳定且跨机器一致。
 
+> 人脸识别与聚类不在 Rust 子命令里：是独立的 Python 脚本 `scripts/faces/`，读 `cache/album.db` 与 1280 缩略图，写回 `faces` / `persons` 表（见 §5）。
+
 ## 4. 模块职责
 
 ```
@@ -112,6 +114,19 @@ src/
 - 原生 JS，无框架。图片走缩略图→原图回退，视频优先网页版；键盘 ← → 切换、Esc 返回。
 - 列表页只在浏览器端过滤（构建期把索引落成 JSON）。
 
+**人脸检测 / 聚类 / 合并（scripts/faces/，Python）**
+- `detect.py`：insightface `buffalo_l`（SCRFD `det_10g` + ArcFace `w600k_r50`）读 1280 缩略图，每张脸存 512 维特征到 `faces` 表（`face_done` 记录已处理的 key，可断点续跑）。
+- `cluster.py`：特征归一化 → 按阈值建余弦相似图（分块 matmul）→ 连通分量 = 一个人物；按照片数排序写 `persons` 表，并把 200×200 封面裁图存 `site/faces/<id>.jpg`。
+- `merge.py`：把同名（或 `--pairs` 手动指定）的人物合并为一个：改 `faces.person_id`、重算张数/封面、删旧人物。重跑聚类会改变 person id，命名/合并要等最终聚类之后做。
+- 页面：`/f/` 人物墙（头像 + 张数 + 「✏️ 标注」按钮）与 `/f/<id>/` 该人物全部照片；查看器里照片会带「👤 人物」芯片。
+
+**人物命名与人物关系图（pname.cgi / rel.cgi）**
+- `pname.cgi`：读写 `person_names.jsonl`（`{"id":1,"name":"小明"}`，按 id 覆盖）；`/f/` 页点「✏️ 标注」输入名字 → POST；`render` 经本机回环拉取覆盖 `persons.name`。
+- 人物关系图 `/r/`：`render` 从 `faces` 按 `media_id` 聚合，统计"同图出现"的人物对次数（同一照片内先按 person 去重，不会自环），写 `site/r/graph.json`（nodes + 带次数的 edges）。
+- 页面用 Canvas 画力导向图（节点大小 ∝ 照片数、边粗细 ∝ 同图次数），可缩放/平移/拖点/搜索/重置；点人物跳 `/f/<id>/`。
+- 点一条边 → 输入一段关系文字（自由文本、不分方向，如「父女」「朋友」）→ `rel.cgi` 写入 `person_relations.jsonl`（`{"a":1,"b":3,"rel":"父女"}`，`a<b`，同对覆盖，空文字 = 删除）。
+- `rel.cgi` 校验：只接受 `{"a":<数字>,"b":<数字>,"rel":"<文本>"}` 且 `a<b`；先删同对旧行再追加，`mktemp` + 原子 `mv`。
+
 ## 6. 用户标注系统（署名 + 时间 + "+1"）
 
 纯静态站最大的问题是"不能写"。这里用**一个极简 CGI + 一个追加式 JSONL 文件**解决了它，同时保持浏览完全只读。
@@ -130,6 +145,8 @@ src/
 - 标注时**必填用户名**（任意字符串），首次填后存 `localStorage`，之后自动带出。
 - 照片下显示 `📝 作者 · 时间：内容` + `👍 N（赞同者）[+1]`；自己已赞同则显示"已赞同（点取消）"。
 - 用户标签会并入标签云/分类（render 经本机回环拉取 `annotations.jsonl` 合并）。
+
+> 同一套思路还用在 `pname.cgi`（人物命名，`person_names.jsonl`）和 `rel.cgi`（人物关系，`person_relations.jsonl`）。
 
 **安全加固（因为是公开可 POST 的面）**
 - `key` 只接受 **16 位十六进制**（挡住 `.*` / `&` / `/` 等注入，防止清库或写坏 JSON）。
@@ -180,6 +197,8 @@ cargo build --release
 ```bash
 node --test tests/annot_core_test.js      # 前端纯逻辑（用户名校验 / +1 切换 / 时间格式化）
 sh        tests/annot_cgi_test.sh         # 标注 CGI（ts 注入 / +1 保留 / 注入与 XSS 防护）
+node --test tests/graph_core_test.js      # 关系图纯逻辑（rel key / 关系解析 / 点到线段距离 / 选边）
+sh        tests/rel_cgi_test.sh           # 关系标注 CGI（去重 / 删除 / 非法输入拒绝）
 ```
 
 ## 9. 目录结构
@@ -191,9 +210,11 @@ lightweight-album/
 ├── Cargo.toml / Cargo.lock
 ├── src/             Rust 构建器（11 个模块）
 ├── assets/          app.js（查看器+标注）、app.css；leaflet.* 为第三方（地图，BSD 许可）
-├── scripts/         读图/转码辅助脚本（代理片段、批量重编码等）
+├── scripts/         读图/转码辅助脚本（代理片段、批量重编码等）；faces/ 为人脸检测/聚类/合并脚本
 ├── annot.cgi        标注读写 CGI（部署到站点根旁）
-└── tests/           annot_cgi_test.sh、annot_core_test.js
+├── pname.cgi        人物命名 CGI
+├── rel.cgi          人物关系标注 CGI
+└── tests/           annot_cgi_test.sh、annot_core_test.js、rel_cgi_test.sh、graph_core_test.js
 ```
 
 > 本目录是一份**清洗后的快照**：路径、IP、账号等已换成占位符（`/mnt/nas`、`nas.local`、示例名）。`assets/leaflet.*` 为第三方开源库，按原许可随附。
