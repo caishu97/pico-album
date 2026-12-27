@@ -10,7 +10,7 @@ use std::path::Path;
 
 const PER_PAGE: usize = 500;
 /// 静态资源版本号：改 app.js/app.css 后 +1，强制浏览器重新拉取
-const ASSET_VER: &str = "14";
+const ASSET_VER: &str = "15";
 
 pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     let media = db::all_media(conn)?;
@@ -706,9 +706,10 @@ fn write_relations(cfg: &Config, conn: &Connection,
               format!(r#"{{"nodes":[{}],"edges":[{}]}}"#, nodes_json.join(","), edges_json.join(",")))?;
 
     let body = r#"<h1>人物关系图</h1>
-<p class="relhint">线条越粗 = 同框照片越多。点一条线标注关系（如「父女」「朋友」）；点人物看 ta 的照片；勾头像右上角的小方块 → 只看 ta 和 2 度以内的关联人（可多选）。</p>
+<p class="relhint">线条越粗 = 同框照片越多。点一条线标注关系（如「父女」「朋友」）；点人物看 ta 的照片；勾头像右上角的小方块 → 只看 ta 和所选「关联度」以内的人（可多选）。</p>
 <div class="relbar">
   <label>最少同图 <input id="relmin" type="range" min="1" max="10" value="2"><b id="relminv">2</b></label>
+  <label>关联度 <select id="reldeg"><option value="1">1 度</option><option value="2" selected>2 度</option><option value="3">3 度</option><option value="0">全部</option></select></label>
   <input id="relq" placeholder="找人…">
   <button id="relreset" type="button">重置布局</button>
   <span id="relstat"></span>

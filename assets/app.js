@@ -336,13 +336,15 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     const minVEl = document.getElementById('relminv');
     const qEl = document.getElementById('relq');
     const resetEl = document.getElementById('relreset');
-    const S = { nodes: [], edges: [], rels: {}, sel: new Set(), min: 2, scale: 1, tx: 0, ty: 0, q: '', drag: null, W: 800, H: 500 };
+    const degEl = document.getElementById('reldeg');
+    const S = { nodes: [], edges: [], rels: {}, sel: new Set(), deg: 2, min: 2, scale: 1, tx: 0, ty: 0, q: '', drag: null, W: 800, H: 500 };
     let pos = {};
     if (minEl) S.min = +minEl.value || 2;
+    if (degEl) S.deg = +degEl.value;
     const visible = () => S.edges.filter(e => e.c >= S.min);
     function activeSet() {
       if (!S.sel.size) return null;
-      return AnnotCore.reachable(Array.from(S.sel), visible(), 2);
+      return AnnotCore.reachable(Array.from(S.sel), visible(), S.deg || Infinity);
     }
     function activeEdges() {
       const act = activeSet();
@@ -585,6 +587,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       simulate(300); fit(); draw();
     });
     if (qEl) qEl.addEventListener('input', () => { S.q = qEl.value || ''; draw(); });
+    if (degEl) degEl.addEventListener('change', () => { S.deg = +degEl.value || 0; if (S.sel.size) { simulate(120); fit(); } draw(); });
     if (resetEl) resetEl.addEventListener('click', () => { S.sel.clear(); initPos(); simulate(300); fit(); draw(); });
 
     Promise.all([
