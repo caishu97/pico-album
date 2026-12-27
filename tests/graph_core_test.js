@@ -31,3 +31,11 @@ test('reachable: 直接+间接关联；孤立点只含自己；空选返回空',
   assert.deepEqual([...A.reachable([6], edges)].sort(), [6]);
   assert.deepEqual([...A.reachable([], edges)].sort(), []);
 });
+
+test('reachable: maxDepth 限制层数（2 度 = 直接 + 间接一层）', () => {
+  const edges = [{a:1,b:2},{a:2,b:3},{a:3,b:7},{a:1,b:4,}];
+  assert.deepEqual([...A.reachable([1], edges, 1)].sort(), [1,2,4]);
+  assert.deepEqual([...A.reachable([1], edges, 2)].sort(), [1,2,3,4]);
+  assert.deepEqual([...A.reachable([1], edges, 3)].sort(), [1,2,3,4,7]);
+  assert.deepEqual([...A.reachable([1], edges)].sort(), [1,2,3,4,7]);
+});

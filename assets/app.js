@@ -42,20 +42,21 @@ const AnnotCore = (() => {
     }
     return best;
   }
-  function reachable(start, edges) {
+  function reachable(start, edges, maxDepth) {
+    const depth = maxDepth == null ? Infinity : maxDepth;
     const adj = {};
     (edges || []).forEach(e => {
       (adj[e.a] = adj[e.a] || []).push(e.b);
       (adj[e.b] = adj[e.b] || []).push(e.a);
     });
-    const seen = new Set(), q = (start || []).map(Number);
-    while (q.length) {
-      const id = q.pop();
-      if (seen.has(id)) continue;
-      seen.add(id);
-      (adj[id] || []).forEach(n => { if (!seen.has(n)) q.push(n); });
+    const seen = new Map(), q = [];
+    (start || []).forEach(s => { s = Number(s); if (!seen.has(s)) { seen.set(s, 0); q.push(s); } });
+    for (let i = 0; i < q.length; i++) {
+      const id = q[i], d = seen.get(id);
+      if (d >= depth) continue;
+      (adj[id] || []).forEach(n => { if (!seen.has(n)) { seen.set(n, d + 1); q.push(n); } });
     }
-    return seen;
+    return new Set(seen.keys());
   }
   return { validateUser, plus1Toggle, fmtTime, relKey, parseRels, segDist, pickEdge, reachable };
 })();
@@ -341,7 +342,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     const visible = () => S.edges.filter(e => e.c >= S.min);
     function activeSet() {
       if (!S.sel.size) return null;
-      return AnnotCore.reachable(Array.from(S.sel), visible());
+      return AnnotCore.reachable(Array.from(S.sel), visible(), 2);
     }
     function activeEdges() {
       const act = activeSet();
