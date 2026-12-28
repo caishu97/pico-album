@@ -10,7 +10,7 @@ use std::path::Path;
 
 const PER_PAGE: usize = 500;
 /// 静态资源版本号：改 app.js/app.css 后 +1，强制浏览器重新拉取
-const ASSET_VER: &str = "15";
+const ASSET_VER: &str = "27";
 
 pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     let media = db::all_media(conn)?;
@@ -29,6 +29,7 @@ pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     // 静态资源
     fs::write(site.join("assets/app.css"), include_str!("../assets/app.css"))?;
     fs::write(site.join("assets/app.js"), include_str!("../assets/app.js"))?;
+    fs::write(site.join("assets/pad.js"), include_str!("../assets/pad.js"))?;
     fs::copy(Path::new("assets/leaflet.js"), site.join("assets/leaflet.js"))?;
     fs::copy(Path::new("assets/leaflet.css"), site.join("assets/leaflet.css"))?;
 
@@ -42,6 +43,7 @@ pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     // 首页 / 时间线
     write_home(cfg, &media, &years)?;
     write_timeline_index(cfg, &media, &years)?;
+    write_onthisday(cfg, &media)?;
 
     for (y, months) in &years {
         let mut mcount: Vec<(String, usize, usize)> = Vec::new();
@@ -55,6 +57,9 @@ pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     }
 
     write_viewer(cfg)?;
+    write_random(cfg, &years)?;
+    write_clock(cfg)?;
+    write_frame(cfg)?;
     write_tags(cfg, &media, conn, &user_tags)?;
     write_map(cfg, &media)?;
     write_places(cfg, &media, &years)?;
@@ -109,7 +114,7 @@ fn orig_url(cfg: &Config, m: &Media) -> String {
 
 fn page_shell(cfg: &Config, title: &str, active: &str, crumbs: &[(String, String)], body: &str) -> String {
     let nav = [
-        ("/", "🖼", "照片"), ("/t/", "🕒", "时间线"), ("/c/", "📁", "合集"), ("/tags/", "☁️", "标签"), ("/p/", "📍", "地点"), ("/map/", "🗺", "地图"),
+        ("/", "🖼", "照片"), ("/t/", "🕒", "时间线"), ("/onthisday/", "🗓", "往年"), ("/c/", "📁", "合集"), ("/tags/", "☁️", "标签"), ("/p/", "📍", "地点"), ("/map/", "🗺", "地图"),
         ("/f/", "👤", "人物"), ("/r/", "🕸", "关系"), ("/s/", "🏷", "场景"), ("/starred/", "⭐", "收藏"),
     ];
     let links = nav.iter().map(|(h, i, n)| {
@@ -145,6 +150,7 @@ fn page_shell(cfg: &Config, title: &str, active: &str, crumbs: &[(String, String
 <div class="main">{crumbs}{body}</div>
 <script>window.SITE="{site}";</script>
 <script src="{site}/assets/app.js?v={ver}"></script>
+<script src="{site}/assets/pad.js?v={ver}"></script>
 </body></html>"#,
         title = util::html_escape(title),
         site = cfg.site_url,
@@ -173,6 +179,14 @@ fn fmt_dur(s: f64) -> String {
 
 fn write_home(cfg: &Config, media: &[Media], years: &BTreeMap<String, BTreeMap<String, Vec<usize>>>) -> Result<()> {
     let mut body = String::from("<h1>相册</h1>");
+    // 相框仪表盘（ES5 pad.js 填时钟/天气）
+    body.push_str(&format!(
+        r##"<div class="padbar">
+  <a class="padcard" id="padclock" href="{site}/clock/"><span class="ptime" id="padtime">--:--</span><span class="pdate" id="paddate"></span><span class="plabel">🕐 全屏时钟</span></a>
+  <a class="padcard" id="padplay" href="{site}/frame/"><span class="pbig">▶</span><span class="plabel">随机播放全部</span></a>
+  <div class="padcard padw" id="padw">天气加载中…</div>
+  <a class="padcard padfull" id="padfull" href="javascript:void(0)"><span class="pbig">⛶</span><span class="plabel">全屏</span></a>
+</div>"##, site = cfg.site_url));
     // 年份卡片
     body.push_str(r#"<h2>按年份 <a class="more" href="/t/">时间线</a></h2><div class="row">"#);
     for (y, months) in years.iter().rev() {
@@ -185,6 +199,8 @@ fn write_home(cfg: &Config, media: &[Media], years: &BTreeMap<String, BTreeMap<S
             cfg.site_url, y, thumb_url(cfg, &cover.key, 320), y));
     }
     body.push_str("</div>");
+    // 往年今日（app.js 按浏览器"今天"填充）
+    body.push_str(r#"<h2 id="otdh">往年今日 <span class="more"><a id="otdday">往年同日 ›</a> · <a id="otdmonth">往年同月 ›</a></span></h2><div class="row" id="otdrow"></div>"#);
     // 最近
     body.push_str(&format!(r#"<h2>最近 <span class="more">{} 项</span></h2><div class="grid">"#, media.len()));
     for (i, m) in media.iter().enumerate().take(48) {
@@ -494,6 +510,160 @@ fn write_month(cfg: &Config, media: &[Media], y: &str, mo: &str, ids: &[usize]) 
                        (format!("{}月", mo), String::new())])
 }
 
+/// 「往年」：按 media 的 taken_at 预生成同日（366 个 MM-DD）与同月（12 个 MM）集合，前端按浏览器今天跳转
+fn write_onthisday(cfg: &Config, media: &[Media]) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join("onthisday");
+    fs::create_dir_all(&dir)?;
+
+    let mut days: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut months: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut ymonths: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, m) in media.iter().enumerate() {
+        let t = match m.taken_at.as_deref() {
+            Some(s) if s.len() >= 10 => s,
+            _ => continue,
+        };
+        if &t[0..4] == "0000" { continue; }
+        let yy = &t[0..4];
+        let mm = &t[5..7];
+        let dd = &t[8..10];
+        months.entry(mm.to_string()).or_default().push(i);
+        days.entry(format!("{}-{}", mm, dd)).or_default().push(i);
+        ymonths.entry((yy.to_string(), mm.to_string())).or_default().push(i);
+    }
+
+    for (md, ids) in &days {
+        let (mm, dd) = md.split_once('-').unwrap();
+        let title = format!("同日 · {}月{}日", mm.trim_start_matches('0'), dd.trim_start_matches('0'));
+        write_collection(cfg, media, ids, &format!("onthisday/day/{}", md), &title, "/onthisday/",
+                         &format!("onthisday/day/{}", md),
+                         &[("相册".into(), "/".into()), ("往年".into(), "/onthisday/".into()),
+                           (title.clone(), String::new())])?;
+    }
+    // 往年同月：按 (年, 月) 生成集合（往年 = 往年同月的各个年份），并写 index.json 供 landing 页 JS 用
+    for ((yy, mm), ids) in &ymonths {
+        let title = format!("{}年{}月", yy, mm.trim_start_matches('0'));
+        write_collection(cfg, media, ids, &format!("onthisday/month/{}-{}", yy, mm), &title, "/onthisday/",
+                         &format!("onthisday/month/{}-{}", yy, mm),
+                         &[("相册".into(), "/".into()), ("往年".into(), "/onthisday/".into()),
+                           (format!("往年同月 · {}月", mm.trim_start_matches('0')), format!("/onthisday/month/{}/", mm)),
+                           (title.clone(), String::new())])?;
+    }
+    let mut months_index: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    for ((yy, mm), ids) in &ymonths {
+        months_index.entry(mm.clone()).or_default().insert(yy.clone(), ids.len());
+    }
+    let months_json: Vec<String> = months_index.iter().map(|(mm, ys)| {
+        let inner: Vec<String> = ys.iter().map(|(y, n)| format!("\"{}\":{}", y, n)).collect();
+        format!("\"{}\":{{{}}}", mm, inner.join(","))
+    }).collect();
+    fs::write(dir.join("index.json"), format!(r#"{{"months":{{{}}}}}"#, months_json.join(",")))?;
+    // 每个月一个 landing 页：JS 按浏览器今天列出「往年这个月」的年份入口（不含今年）
+    for mm in months.keys() {
+        let d = dir.join("month").join(mm);
+        fs::create_dir_all(&d)?;
+        if let Ok(rd) = fs::read_dir(&d) {
+            for e in rd.flatten() {
+                let n = e.file_name().to_string_lossy().to_string();
+                if n == "list.json" || (n.starts_with('p') && n.ends_with(".html")) {
+                    let _ = fs::remove_file(e.path());
+                }
+            }
+        }
+        let m_num = mm.trim_start_matches('0');
+        let body = format!(r##"<h1>往年同月 · {}月</h1>
+<p class="relhint">下面列出往年这个月的照片（不含今年）。</p>
+<div class="months" id="otdmlist" data-mm="{}"></div>"##, m_num, mm);
+        fs::write(d.join("index.html"), page_shell(cfg, &format!("往年同月 · {}月", m_num), "/onthisday/",
+            &[("相册".into(), "/".into()), ("往年".into(), "/onthisday/".into()),
+              (format!("往年同月 · {}月", m_num), String::new())], &body))?;
+    }
+
+    let body = r##"<h1>往年</h1>
+<p class="relhint">按今天的日期列出往年同日 / 同月的照片和视频（用浏览器的“今天”计算）。</p>
+<div class="months">
+  <a class="month" id="otddaycard" href="#"><div class="t"><span id="otddayt">往年同日</span><span></span></div></a>
+  <a class="month" id="otdmonthcard" href="#"><div class="t"><span id="otdmontht">往年同月</span><span></span></div></a>
+</div>"##;
+    fs::write(dir.join("index.html"), page_shell(cfg, "往年", "/onthisday/",
+        &[("相册".into(), "/".into()), ("往年".into(), String::new())], body))?;
+    Ok(())
+}
+
+/// 随机播放「所有」的分片清单：每个 年/月 一个 {s, n}
+fn write_random(cfg: &Config, years: &BTreeMap<String, BTreeMap<String, Vec<usize>>>) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join("random");
+    fs::create_dir_all(&dir)?;
+    let mut parts: Vec<String> = Vec::new();
+    for (y, months) in years {
+        if y == "0000" { continue; }
+        for (mo, ids) in months {
+            if ids.is_empty() { continue; }
+            parts.push(format!(r#"{{"s":"t/{}/{}","n":{}}}"#, y, mo, ids.len()));
+        }
+    }
+    fs::write(dir.join("index.json"), format!("[{}]", parts.join(",")))?;
+    Ok(())
+}
+
+/// 全屏时钟页 /clock/（ES5 pad.js）
+fn write_clock(cfg: &Config) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join("clock");
+    fs::create_dir_all(&dir)?;
+    let html = format!(r##"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>时钟 · 相册</title>
+<link rel="stylesheet" href="{site}/assets/app.css?v={ver}"></head><body class="clockpage">
+<div class="clockwrap" id="clockwrap">
+  <div class="clocktime" id="clockbig"><span id="clocktime">--:--</span><span class="clocksec" id="clocksec">:--</span></div>
+  <div class="clockdate" id="clockdate"></div>
+  <div class="clockw" id="clockw">天气加载中…</div>
+  <div class="clockcal" id="clockcal">
+    <div class="calhead" id="calhead"></div>
+    <div class="calgrid" id="calgrid"></div>
+  </div>
+  <div class="clockbar">
+    <button class="fbtn" id="clockmode" type="button">📅 日历</button>
+    <button class="fbtn" id="clockin" type="button">⛶ 全屏</button>
+    <button class="fbtn" id="clockout" type="button">⛶ 退出全屏</button>
+    <a class="fbtn" href="{site}/" title="返回相册">←</a>
+  </div>
+</div>
+<script>window.SITE="{site}";</script>
+<script src="{site}/assets/pad.js?v={ver}"></script>
+</body></html>"##, site = cfg.site_url, ver = ASSET_VER);
+    fs::write(dir.join("index.html"), html)?;
+    Ok(())
+}
+
+/// 全屏随机播放页 /frame/（ES5 pad.js）
+fn write_frame(cfg: &Config) -> Result<()> {
+    let dir = Path::new(&cfg.site_dir).join("frame");
+    fs::create_dir_all(&dir)?;
+    let html = format!(r##"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>随机播放 · 相册</title>
+<link rel="stylesheet" href="{site}/assets/app.css?v={ver}"></head><body class="framepage">
+<div class="framebox" id="framebox">
+  <img id="frameimg" alt="">
+  <div id="framevid"></div>
+  <div class="frameinfo" id="finfo"></div>
+  <div class="framebar">
+    <a class="fbtn" href="{site}/" title="返回相册">←</a>
+    <button class="fbtn" id="fprev" type="button" title="上一张">⏮</button>
+    <button class="fbtn" id="fpause" type="button" title="暂停/播放">⏸</button>
+    <button class="fbtn" id="fnext" type="button" title="下一张">⏭</button>
+    <button class="fbtn" id="frot" type="button" title="旋转">⟳</button>
+    <button class="fbtn" id="fsound" type="button" title="声音">🔇</button>
+    <button class="fbtn" id="ffullin" type="button" title="全屏">⛶ 全屏</button>
+    <button class="fbtn" id="ffullout" type="button" title="退出全屏">⛶ 退出全屏</button>
+  </div>
+</div>
+<script>window.SITE="{site}";</script>
+<script src="{site}/assets/pad.js?v={ver}"></script>
+</body></html>"##, site = cfg.site_url, ver = ASSET_VER);
+    fs::write(dir.join("index.html"), html)?;
+    Ok(())
+}
+
 fn write_viewer(cfg: &Config) -> Result<()> {
     let html = format!(r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>查看 · 相册</title>
@@ -501,18 +671,22 @@ fn write_viewer(cfg: &Config) -> Result<()> {
 <div class="vw" id="viewer">
   <div class="bar"><a href="javascript:history.back()">← 返回</a>
     <a href="{site}/" style="color:#9aa0a6">相册</a>
+    <a id="votd" href="{site}/onthisday/" style="color:#9aa0a6">🗓 往年今日</a>
     <span style="color:#9aa0a6;font-size:12px;margin-left:auto">← → 切换 · Esc 返回</span></div>
   <div class="stage" id="vstage"></div>
   <div class="info" id="vinfo"></div>
   <div class="acts" id="vacts"></div>
   <div class="strip" id="vstrip"></div>
-  <div style="display:flex;gap:10px;justify-content:center;padding:10px">
+  <div class="vbtns" style="display:flex;gap:10px;justify-content:center;padding:10px;flex-wrap:wrap">
     <button class="btn" id="vprev">‹ 上一张</button>
     <button class="btn" id="vnext">下一张 ›</button>
+    <button class="btn" id="vplay">▶ 播放</button>
+    <button class="btn" id="vshuf">顺序</button>
   </div>
 </div>
 <script>window.SITE="{site}";</script>
 <script src="{site}/assets/app.js?v={ver}"></script>
+<script src="{site}/assets/pad.js?v={ver}"></script>
 </body></html>"#, site = cfg.site_url, ver = ASSET_VER);
     fs::write(Path::new(&cfg.site_dir).join("viewer.html"), html)?;
     Ok(())

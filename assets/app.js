@@ -58,7 +58,21 @@ const AnnotCore = (() => {
     }
     return new Set(seen.keys());
   }
-  return { validateUser, plus1Toggle, fmtTime, relKey, parseRels, segDist, pickEdge, reachable };
+  function playNext(order, cur) {
+    if (!order || !order.length) return cur;
+    const k = order.indexOf(cur);
+    return k < 0 ? order[0] : order[(k + 1) % order.length];
+  }
+  function shuffleOrder(n, rnd) {
+    const r = typeof rnd === 'function' ? rnd : Math.random;
+    const a = Array.from({ length: n || 0 }, (_, i) => i);
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(r() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+  return { validateUser, plus1Toggle, fmtTime, relKey, parseRels, segDist, pickEdge, reachable, playNext, shuffleOrder };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
 
@@ -82,10 +96,11 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     const src = params.get('src') || `t/${params.get('y') || ''}/${params.get('m') || ''}`;
     let i = parseInt(params.get('i') || '0', 10) || 0;
     let items = [];
+    let playing = false, shuffle = false, order = null, timer = null;
 
     fetch(`${SITE}/${src}/list.json`)
       .then(r => r.json())
-      .then(d => { items = d.items || []; buildStrip(); show(); })
+      .then(d => { items = d.items || []; if (shuffle) order = AnnotCore.shuffleOrder(items.length); buildStrip(); show(); })
       .catch(() => { document.getElementById('vstage').textContent = '加载失败'; });
 
     const stage = document.getElementById('vstage');
@@ -111,6 +126,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     function url(it) { return it.o || ''; }
 
     function show() {
+      if (timer) { clearTimeout(timer); timer = null; }
       if (!items.length) { stage.textContent = '空'; return; }
       i = (i % items.length + items.length) % items.length;
       const it = items[i];
@@ -120,6 +136,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
         const play = it.w || orig;
         stage.innerHTML = `<video src="${play}" controls autoplay playsinline></video>`;
         const v = stage.querySelector('video');
+        v.onended = () => { if (playing) advance(); };
         v.onerror = () => {
           stage.innerHTML = `<div style="color:#bbb;text-align:center;padding:20px">浏览器无法播放这个视频格式<br><br>
             <a class="act" target="_blank" href="${orig}">下载原片</a></div>`;
@@ -163,6 +180,26 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       [...strip.children].forEach((c, k) => c.classList.toggle('on', k === i));
       document.title = it.d + ' · 相册';
       history.replaceState(null, '', `?src=${src}&i=${i}`);
+      // 顶栏「往年今日」→ 当前照片所在日期的往年同日（不是系统今天）
+      const votd = document.getElementById('votd');
+      if (votd) {
+        const m = String(it.d || '').match(/^(\d{4})年(\d{1,2})月(\d{1,2})日$/);
+        votd.href = m
+          ? `${SITE}/onthisday/day/${String(m[2]).padStart(2, '0')}-${String(m[3]).padStart(2, '0')}/`
+          : `${SITE}/onthisday/`;
+      }
+      scheduleAuto(it);
+    }
+
+    function scheduleAuto(it) {
+      if (!playing) return;
+      if (it.k === 'v') return;   // 视频靠 ended 事件推进
+      timer = setTimeout(advance, 3000);
+    }
+    function advance() {
+      if (items.length < 2) return;
+      i = AnnotCore.playNext(order || items.map((_, k) => k), i);
+      show();
     }
 
     function fmtDur(s) {
@@ -185,6 +222,23 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
 
     document.getElementById('vprev').onclick = () => { i--; show(); };
     document.getElementById('vnext').onclick = () => { i++; show(); };
+    const vplay = document.getElementById('vplay'), vshuf = document.getElementById('vshuf');
+    if (vplay) vplay.onclick = () => {
+      playing = !playing;
+      vplay.textContent = playing ? '⏸ 暂停' : '▶ 播放';
+      if (!playing) {
+        if (timer) { clearTimeout(timer); timer = null; }
+        const v = stage.querySelector('video');
+        if (v) v.pause();
+      } else if (items.length) {
+        show();
+      }
+    };
+    if (vshuf) vshuf.onclick = () => {
+      shuffle = !shuffle;
+      order = shuffle ? AnnotCore.shuffleOrder(items.length) : null;
+      vshuf.textContent = shuffle ? '🔀 随机' : '顺序';
+    };
     addEventListener('keydown', e => {
       if (ed.style.display !== 'none') { if (e.key === 'Escape') ed.style.display = 'none'; return; }  // 编辑弹窗打开时不切图
       if (e.key === 'ArrowLeft') { i--; show(); }
@@ -269,7 +323,8 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       .catch(() => { res.innerHTML = '<div class="empty">索引加载失败</div>'; });
 
     function render() {
-      const q = (document.querySelector('.search input')?.value || q0 || '').trim();
+      const qi = document.querySelector('.search input');
+      const q = ((qi && qi.value) || q0 || '').trim();
       const active = chips.filter(c => c.classList.contains('on')).map(c => c.dataset.f);
       const out = data.filter(it => {
         if (q) {
@@ -291,8 +346,10 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
     }
 
     chips.forEach(c => c.onclick = () => { c.classList.toggle('on'); render(); });
-    document.querySelector('.search')?.addEventListener('submit', e => { e.preventDefault(); render(); });
-    document.querySelector('.search input')?.addEventListener('input', render);
+    const sform = document.querySelector('.search');
+    if (sform) sform.addEventListener('submit', e => { e.preventDefault(); render(); });
+    const sinp = document.querySelector('.search input');
+    if (sinp) sinp.addEventListener('input', render);
   }
 
   /* ---------------- 人物命名（/f/ 页） ---------------- */
@@ -607,5 +664,74 @@ if (typeof module !== 'undefined' && module.exports) module.exports = AnnotCore;
       });
       size(); initPos(); simulate(300); fit(); draw();
     }).catch(() => { if (statEl) statEl.textContent = '加载失败'; });
+  }
+
+  /* ---------------- 首页「往年今日」（按浏览器今天） ---------------- */
+  const otdrow = document.getElementById('otdrow');
+  if (otdrow) {
+    const now = new Date();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const year = now.getFullYear();
+    const daySrc = `onthisday/day/${mm}-${dd}`;
+    const aD = document.getElementById('otdday'), aM = document.getElementById('otdmonth');
+    if (aD) aD.href = `${SITE}/onthisday/day/${mm}-${dd}/`;
+    if (aM) aM.href = `${SITE}/onthisday/month/${mm}/`;
+    const hideOtd = () => {
+      otdrow.style.display = 'none';
+      const h = document.getElementById('otdh'); if (h) h.style.display = 'none';
+    };
+    fetch(`${SITE}/onthisday/day/${mm}-${dd}/list.json`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        const all = (d && d.items) || [];
+        const picks = [];
+        all.forEach((it, k) => {
+          if (String(it.d || '').startsWith(year + '年')) return;
+          if (picks.length < 24) picks.push([it, k]);
+        });
+        if (!picks.length) { hideOtd(); return; }
+        otdrow.innerHTML = picks.map(([it, k]) =>
+          `<a class="tile" href="${SITE}/viewer.html?src=${daySrc}&i=${k}"><img loading="lazy" src="${thumbUrl(it.t)}" alt="">${it.k === 'v' ? '<span class="badge">▶</span>' : ''}</a>`).join('');
+      })
+      .catch(hideOtd);
+  }
+
+  /* ---------------- /onthisday/month/MM/ 往年同月年份列表（不含今年） ---------------- */
+  const otdm = document.getElementById('otdmlist');
+  if (otdm) {
+    const mm = otdm.dataset.mm || '';
+    const curYear = new Date().getFullYear();
+    fetch(`${SITE}/onthisday/index.json`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        const ys = (d && d.months && d.months[mm]) || {};
+        const years = Object.keys(ys).map(Number).filter(y => y < curYear).sort((a, b) => b - a);
+        if (!years.length) { otdm.innerHTML = '<p class="relhint">没有往年的这个月</p>'; return; }
+        otdm.innerHTML = years.map(y =>
+          `<a class="month" href="${SITE}/onthisday/month/${y}-${mm}/"><div class="t"><span>${y}年${+mm}月</span><span>${ys[String(y)]} 项</span></div></a>`).join('');
+      })
+      .catch(() => {});
+  }
+
+  /* ---------------- /onthisday/ 页卡片（按浏览器今天） ---------------- */
+  const otdDayCard = document.getElementById('otddaycard');
+  if (otdDayCard) {
+    const now = new Date();
+    const mm = String(now.getMonth() + 1).padStart(2, '0');
+    const dd = String(now.getDate()).padStart(2, '0');
+    const tD = document.getElementById('otddayt'), tM = document.getElementById('otdmontht');
+    const mCard = document.getElementById('otdmonthcard');
+    if (mCard) mCard.href = `${SITE}/onthisday/month/${mm}/`;
+    if (tM) tM.textContent = `往年同月 · ${+mm}月`;
+    fetch(`${SITE}/onthisday/day/${mm}-${dd}/list.json`)
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        const n = (d && d.items) ? d.items.length : 0;
+        if (!n) { if (tD) tD.textContent = `往年同日 · ${+mm}月${+dd}日（没有照片）`; return; }
+        otdDayCard.href = `${SITE}/onthisday/day/${mm}-${dd}/`;
+        if (tD) tD.textContent = `往年同日 · ${+mm}月${+dd}日（${n} 项）`;
+      })
+      .catch(() => {});
   }
 })();

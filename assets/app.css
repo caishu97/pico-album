@@ -86,3 +86,90 @@ h2 .more{margin-left:auto;font-size:13px;color:var(--accent);font-weight:400}
 .relzoom{position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:6px}
 .relzoom button{width:34px;height:34px;border-radius:8px;border:1px solid var(--line);background:#fff;color:#202124;font-size:18px;line-height:1;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.12);padding:0}
 .relzoom button:hover{background:#f1f3f4}
+
+/* 相框仪表盘（时钟 / 随机播放 / 天气） */
+.padbar{display:flex;gap:12px;margin:0 0 18px;flex-wrap:wrap}
+.padcard{flex:1 1 180px;min-height:110px;border-radius:16px;background:#f1f3f4;padding:14px 16px;display:flex;flex-direction:column;justify-content:center;gap:4px;text-decoration:none;color:var(--fg)}
+a.padcard:hover{background:#e8eaed}
+.padcard .ptime{font-size:40px;font-weight:600;line-height:1.1;letter-spacing:1px}
+.padcard .pdate{font-size:14px;color:var(--muted)}
+.padcard .plabel{font-size:13px;color:var(--muted);margin-top:4px}
+.padcard .pbig{font-size:36px;line-height:1.1;color:var(--accent)}
+.padw{font-size:15px;line-height:1.6;cursor:pointer}
+
+/* 全屏时钟 / 随机播放 */
+body.clockpage,body.framepage{margin:0;background:#000;color:#fff;overflow:hidden;font-family:-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif}
+.clockwrap{height:100vh;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;padding:0 10px 90px;text-align:center}
+.clocktime{font-size:21vw;font-weight:200;line-height:1;white-space:nowrap}
+.clocksec{font-size:6vw;opacity:.65;margin-left:4px}
+.clockdate{font-size:4.4vw;opacity:.85}
+.clockw{font-size:3.4vw;opacity:.8;min-height:1.5em}
+.clockbar,.framebar{position:fixed;left:50%;bottom:16px;-webkit-transform:translateX(-50%);transform:translateX(-50%);display:flex;justify-content:center;align-items:center;flex-wrap:nowrap;max-width:96%;padding:6px 8px;border-radius:24px;background:rgba(18,18,18,.68);box-shadow:0 6px 22px rgba(0,0,0,.4);box-sizing:border-box}
+.fbtn{display:inline-flex;align-items:center;justify-content:center;height:46px;min-width:46px;padding:0 14px;border:0;border-radius:16px;background:rgba(255,255,255,.12);color:#fff;font-size:15px;line-height:1;text-decoration:none;cursor:pointer;white-space:nowrap;box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+.fbtn:hover,.fbtn:active{background:rgba(255,255,255,.28)}
+.framebar .fbtn,.clockbar .fbtn{margin:0 3px}
+.framebox{position:fixed;top:0;right:0;bottom:0;left:0;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
+#frameimg{position:absolute;left:50%;top:50%;max-width:100vw;max-height:100vh;display:none;-webkit-transform:translate(-50%,-50%);transform:translate(-50%,-50%)}
+#framevid video{max-width:100vw;max-height:100vh}
+.frameinfo{position:fixed;right:10px;top:8px;font-size:12px;color:#ffffffb0;text-align:right;max-width:60vw}
+
+
+/* 600×1024 等窄屏（电子相框平板） */
+@media(max-width:720px){
+  .top{height:52px;padding:0 10px;gap:8px}
+  .logo{font-size:15px}.logo .dot{width:18px;height:18px}
+  .search{height:36px;padding:0 10px}.search input{font-size:13px}
+  .avatar{display:none}
+  .topnav{top:52px}.topnav a{padding:10px 10px;font-size:13px;gap:4px}
+  .main{padding:12px 10px 80px}
+  h1{font-size:19px;margin:2px 0 12px}
+  h2{font-size:14px;margin:20px 0 8px}
+  .grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:4px}
+  .row{gap:8px}
+  .cardplace{flex:0 0 130px}
+  .months{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
+  .pgrid{grid-template-columns:repeat(auto-fill,minmax(90px,1fr))}
+  .padbar{gap:8px}
+  .padcard{flex:1 1 160px;min-height:0;padding:12px 14px}
+  .padcard .ptime{font-size:34px}
+  .padcard .pbig{font-size:30px}
+  .vw .bar{height:46px;padding:0 10px;gap:8px;font-size:13px}
+  .vw .info{padding:8px 10px;gap:8px 12px}
+  .vw .acts{padding:0 10px 8px}
+  .vw .btns{flex-wrap:wrap}
+  .btn{padding:8px 12px;font-size:13px}
+  .clocktime{font-size:20vw}
+}
+.padcard.padfull{flex:0 0 92px;align-items:center;text-align:center}
+
+/* 时钟页 · 日历模式 + 全屏按钮行 */
+.clockcal{display:none;width:94%;max-width:520px}
+body.calmode .clockcal{display:block}
+body.calmode #clockbig{font-size:11vw}
+body.calmode .clocksec{font-size:3.6vw}
+body.calmode #clockdate{font-size:4.6vw}
+body.calmode .clockw{font-size:3.2vw}
+.calhead{font-size:5.5vw;margin:0 0 10px;opacity:.9}
+.calgrid{display:flex;flex-wrap:wrap}
+.calgrid .calw,.calgrid .cald{width:14.28%;box-sizing:border-box;text-align:center}
+.calgrid .calw{font-size:3.2vw;opacity:.6;padding:6px 0}
+.calgrid .cald{font-size:4.4vw;padding:8px 0;border-radius:8px}
+.calgrid .cald.empty{visibility:hidden}
+.calgrid .cald.today{background:#ffd54f;color:#000;font-weight:600}
+
+@media(max-height:520px){.fbtn{height:40px;min-width:40px;padding:0 10px;font-size:14px}}
+
+/* 横屏（如 1024×600）时日历/文字按高度缩放，避免和底栏重叠 */
+@media(min-width:721px){
+  .clockw{font-size:16px;font-size:3.6vh}
+  .calhead{font-size:26px;font-size:5.4vh;margin:0 0 6px}
+  .calgrid .calw{font-size:14px;font-size:2.8vh;padding:3px 0}
+  .calgrid .cald{font-size:20px;font-size:4.2vh;padding:4px 0}
+  .clockdate{font-size:26px;font-size:5vh}
+  .clocksec{font-size:30px;font-size:7vh}
+  body.calmode #clockbig{font-size:11vh}
+  body.calmode .clocksec{font-size:3.2vh}
+  body.calmode #clockdate{font-size:3.4vh}
+  body.calmode .clockw{font-size:3.2vh}
+  body.calmode .calhead{font-size:5vh;margin:0 0 4px}
+}

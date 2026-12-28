@@ -128,6 +128,12 @@ src/
 - Clicking an edge prompts for a free-text relation (undirected, e.g. "parent-child", "friends") and `rel.cgi` writes `person_relations.jsonl` (`{"a":1,"b":3,"rel":"family"}`, `a<b`, overwrite per pair, empty text deletes).
 - `rel.cgi` only accepts `{"a":<int>,"b":<int>,"rel":"<text>"}` with `a<b`; it removes the old row for the pair before appending and uses `mktemp` + atomic `mv`.
 
+**Playback / on-this-day / digital photo-frame mode (`app.js` + `pad.js`)**
+- The viewer's bottom bar has `▶ 播放` (play) and `顺序 / 🔀 随机` (sequential / shuffle): photos advance every 3 s, videos advance when they end; shuffle walks a shuffled order once per round.
+- On-this-day: render pre-builds `onthisday/day/<MM>-<DD>/` and `onthisday/month/<YYYY>-<MM>/` collections; `/onthisday/` and `onthisday/month/<MM>/` use the browser's current date to show links (past months exclude the current year). The home "往年今日" block uses today; the viewer's "往年今日" link uses the **current photo's own date**.
+- Digital photo-frame mode (old Android tablet on a desk): `assets/pad.js` is a **pure ES5** script that does not depend on `app.js` (old browsers only accept `var`/`function`/`XMLHttpRequest`). Home top cards: clock (opens `/clock/` fullscreen clock with two modes: clock, or calendar+clock), play (opens `/frame/` fullscreen random player built from the `random/index.json` month-shard manifest: auto/prev/next, rotate, mute, fullscreen), weather (`navigator.geolocation` → `ipapi.co` fallback → Open-Meteo, no API key).
+- A `@media(max-width:720px)` layout covers the 600×1024 portrait tablet; in landscape the bottom control bars are single-line floating pill toolbars that never wrap or overflow.
+
 ## 6. User Annotation System
 
 A pure-static site's biggest problem is that it "can't write". PicoAlbum solves it with **a tiny CGI + an append-style JSONL file**, keeping browsing fully read-only.
@@ -200,6 +206,7 @@ node --test tests/annot_core_test.js      # frontend pure logic (username / +1 t
 sh        tests/annot_cgi_test.sh         # annotation CGI (ts injection / +1 preservation / injection & XSS guards)
 node --test tests/graph_core_test.js      # graph pure logic (rel key / relations parsing / point-to-segment distance / edge picking)
 sh        tests/rel_cgi_test.sh           # relation CGI (dedupe / delete / invalid input rejected)
+node --test tests/pad_core_test.js        # frame pure logic (clock/date labels, weather text, weighted shard pick, shuffle; ES5 syntax check)
 ```
 
 ## 9. Directory Layout
@@ -210,12 +217,12 @@ lightweight-album/
 ├── README.en.md       (this English file)
 ├── Cargo.toml / Cargo.lock
 ├── src/               Rust builder (11 modules)
-├── assets/            app.js (viewer + annotations), app.css; leaflet.* is third-party (map, BSD-licensed)
+├── assets/            app.js (viewer + annotations + graph + on-this-day), pad.js (ES5 photo frame / clock / random player), app.css; leaflet.* is third-party (map, BSD-licensed)
 ├── scripts/           caption/transcode helper scripts (proxy clips, batch re-encode, etc.); faces/ = face detect/cluster/merge scripts
 ├── annot.cgi          annotation read/write CGI (deploy next to the site root)
 ├── pname.cgi          person naming CGI
 ├── rel.cgi            person relation annotation CGI
-└── tests/             annot_cgi_test.sh, annot_core_test.js, rel_cgi_test.sh, graph_core_test.js
+└── tests/             annot_cgi_test.sh, annot_core_test.js, rel_cgi_test.sh, graph_core_test.js, pad_core_test.js
 ```
 
 > This directory is a **sanitized snapshot**: paths, IPs and accounts have been replaced with placeholders (`/mnt/nas`, `nas.local`, example names). `assets/leaflet.*` is a third-party open-source library, bundled under its own license.

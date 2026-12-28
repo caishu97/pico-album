@@ -128,6 +128,12 @@ src/
 - 点一条边 → 输入一段关系文字（自由文本、不分方向，如「父女」「朋友」）→ `rel.cgi` 写入 `person_relations.jsonl`（`{"a":1,"b":3,"rel":"父女"}`，`a<b`，同对覆盖，空文字 = 删除）。
 - `rel.cgi` 校验：只接受 `{"a":<数字>,"b":<数字>,"rel":"<文本>"}` 且 `a<b`；先删同对旧行再追加，`mktemp` + 原子 `mv`。
 
+**播放 / 往年 / 电子相框模式（app.js + pad.js）**
+- 查看器底栏有 `▶ 播放` 与 `顺序 / 🔀 随机`：照片 3 秒自动下一张、视频播完自动下一张；随机是打乱后的顺序走一轮。
+- 往年：render 预生成 `onthisday/day/<MM>-<DD>/`（同日）与 `onthisday/month/<YYYY>-<MM>/`（往年同月按年）；`/onthisday/` 与 `onthisday/month/<MM>/` 用浏览器“今天”动态给出入口（往月不含今年）。首页「往年今日」块按 JS 当天取；查看器顶栏「往年今日」按**当前照片的拍摄日期**取。
+- 电子相框模式（给老安卓平板放桌面当相框）：`assets/pad.js` 是**纯 ES5**、不依赖 `app.js` 的另一套脚本（老浏览器只认 `var`/`function`/`XMLHttpRequest`）。首页顶部卡片：时钟（点进 `/clock/` 全屏时钟，可切换「时钟」/「日历+时钟」两种模式）、随机播放（点进 `/frame/` 全屏随机播放：拉 `random/index.json` 月份分片 → 洗牌 → 自动/手动上一张下一张、旋转、静音、全屏）、天气（`navigator.geolocation` → `ipapi.co` 兜底 → Open-Meteo，无 key）。
+- 600×1024 竖屏有 `@media(max-width:720px)` 一套紧凑布局；横屏时底部按钮条为居中的单行胶囊条，不换行不溢出。
+
 ## 6. 用户标注系统（署名 + 时间 + "+1"）
 
 纯静态站最大的问题是"不能写"。这里用**一个极简 CGI + 一个追加式 JSONL 文件**解决了它，同时保持浏览完全只读。
@@ -200,6 +206,7 @@ node --test tests/annot_core_test.js      # 前端纯逻辑（用户名校验 / 
 sh        tests/annot_cgi_test.sh         # 标注 CGI（ts 注入 / +1 保留 / 注入与 XSS 防护）
 node --test tests/graph_core_test.js      # 关系图纯逻辑（rel key / 关系解析 / 点到线段距离 / 选边）
 sh        tests/rel_cgi_test.sh           # 关系标注 CGI（去重 / 删除 / 非法输入拒绝）
+node --test tests/pad_core_test.js        # 相框纯逻辑（时钟/日期格式、天气文案、分片加权、洗牌；ES5 语法检查）
 ```
 
 ## 9. 目录结构
@@ -210,12 +217,12 @@ lightweight-album/
 ├── README.en.md     (English)
 ├── Cargo.toml / Cargo.lock
 ├── src/             Rust 构建器（11 个模块）
-├── assets/          app.js（查看器+标注）、app.css；leaflet.* 为第三方（地图，BSD 许可）
+├── assets/          app.js（查看器+标注+关系图+往年今日）、pad.js（ES5 电子相框/时钟/随机播放）、app.css；leaflet.* 为第三方（地图，BSD 许可）
 ├── scripts/         读图/转码辅助脚本（代理片段、批量重编码等）；faces/ 为人脸检测/聚类/合并脚本
 ├── annot.cgi        标注读写 CGI（部署到站点根旁）
 ├── pname.cgi        人物命名 CGI
 ├── rel.cgi          人物关系标注 CGI
-└── tests/           annot_cgi_test.sh、annot_core_test.js、rel_cgi_test.sh、graph_core_test.js
+└── tests/           annot_cgi_test.sh、annot_core_test.js、rel_cgi_test.sh、graph_core_test.js、pad_core_test.js
 ```
 
 > 本目录是一份**清洗后的快照**：路径、IP、账号等已换成占位符（`/mnt/nas`、`nas.local`、示例名）。`assets/leaflet.*` 为第三方开源库，按原许可随附。
