@@ -10,7 +10,7 @@ use std::path::Path;
 
 const PER_PAGE: usize = 500;
 /// 静态资源版本号：改 app.js/app.css 后 +1，强制浏览器重新拉取
-const ASSET_VER: &str = "27";
+const ASSET_VER: &str = "31";
 
 pub fn run(cfg: &Config, conn: &Connection) -> Result<()> {
     let media = db::all_media(conn)?;
@@ -641,11 +641,12 @@ fn write_frame(cfg: &Config) -> Result<()> {
     fs::create_dir_all(&dir)?;
     let html = format!(r##"<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>随机播放 · 相册</title>
-<link rel="stylesheet" href="{site}/assets/app.css?v={ver}"></head><body class="framepage">
+<link rel="stylesheet" href="{site}/assets/app.css?v={ver}"></head><body class="framepage hidebar">
 <div class="framebox" id="framebox">
   <img id="frameimg" alt="">
   <div id="framevid"></div>
   <div class="frameinfo" id="finfo"></div>
+  <div class="framemask" id="framemask">▶</div>
   <div class="framebar">
     <a class="fbtn" href="{site}/" title="返回相册">←</a>
     <button class="fbtn" id="fprev" type="button" title="上一张">⏮</button>

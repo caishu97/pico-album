@@ -244,6 +244,7 @@
     var btnPrev = byId('fprev');
     var btnNext = byId('fnext');
     var btnRot = byId('frot');
+    var mask = byId('framemask');
     var btnSound = byId('fsound');
     var shards = [];
     var items = [];
@@ -256,6 +257,21 @@
     var rot = 0;
 
     function clearTimer() { if (timer) { clearTimeout(timer); timer = null; } }
+    function showMask() { if (mask) mask.className = 'framemask on'; }
+    function hideMask() { if (mask) mask.className = 'framemask'; }
+    function tryPlayVideo(v) {
+      if (!v) return;
+      try {
+        var pr = v.play();
+        if (pr && pr.catch) pr.catch(function () {});
+      } catch (e) {}
+    }
+    function kickVideo(v) {
+      if (!v) return;
+      setTimeout(function () {
+        if (v.paused && !paused && curVideo === v) showMask();
+      }, 700);
+    }
     function applyRot() {
       var r = ((rot % 360) + 360) % 360;
       var t = 'translate(-50%,-50%) rotate(' + r + 'deg)';
@@ -311,6 +327,7 @@
       if (!items.length) return;
       var it = items[order[pos]];
       info.textContent = (it.d || '') + (it.c ? ' · ' + it.c : '');
+      hideMask();
       if (it.k === 'v') {
         img.style.display = 'none';
         img.removeAttribute('src');
@@ -318,21 +335,27 @@
         var v = document.createElement('video');
         v.autoplay = true;
         v.setAttribute('autoplay', 'autoplay');
+        v.setAttribute('preload', 'auto');
         if (!sound) { v.muted = true; v.setAttribute('muted', 'muted'); } else { v.muted = false; }
         v.setAttribute('playsinline', 'playsinline');
         v.setAttribute('webkit-playsinline', 'webkit-playsinline');
         v.src = it.w || it.o;
         v.onended = function () { if (!paused) next(); };
         v.onerror = function () { setTimeout(next, 800); };
+        v.onplaying = function () { hideMask(); };
+        v.onloadeddata = function () { if (!paused && v.paused) tryPlayVideo(v); };
+        v.oncanplay = function () { if (!paused && v.paused) tryPlayVideo(v); };
         vidBox.appendChild(v);
         curVideo = v;
         if (paused) { try { v.pause(); } catch (e) {} }
-        else {
+        else { tryPlayVideo(v); kickVideo(v); }
+        // 看门狗：老浏览器解码失败可能不触发 error 事件（只显示“出错了”），5 秒还没元数据就跳过
+        setTimeout(function () {
+          if (curVideo !== v) return;
           try {
-            var pr = v.play();
-            if (pr && pr.catch) pr.catch(function () {});
+            if (v.readyState < 1) next();
           } catch (e) {}
-        }
+        }, 5000);
       } else {
         vidBox.innerHTML = '';
         rot = 0;
@@ -358,19 +381,49 @@
       btnPause.textContent = paused ? '▶' : '⏸';
       if (paused) {
         clearTimer();
+        hideMask();
         if (curVideo) { try { curVideo.pause(); } catch (e) {} }
       } else {
-        if (curVideo) { try { curVideo.play(); } catch (e) {} }
+        if (curVideo) { tryPlayVideo(curVideo); kickVideo(curVideo); }
         else if (items.length) timer = setTimeout(next, 5000);
       }
     };
     if (btnPrev) btnPrev.onclick = function () { prev(); };
     if (btnNext) btnNext.onclick = function () { next(); };
     if (btnRot) btnRot.onclick = function () { rot = (rot + 90) % 360; applyRot(); };
+    if (mask) mask.onclick = function () {
+      hideMask();
+      if (curVideo) tryPlayVideo(curVideo);
+    };
+    function onGesture() {
+      if (!paused && curVideo && curVideo.paused) tryPlayVideo(curVideo);
+    }
+    document.addEventListener('touchstart', onGesture, false);
+    document.addEventListener('click', onGesture, false);
+    function inBar(el) {
+      while (el && el !== document.body) {
+        var cls = el.className ? String(el.className) : '';
+        if (cls.indexOf('framebar') >= 0 || el.id === 'framemask') return true;
+        el = el.parentNode;
+      }
+      return false;
+    }
+    var tbox = byId('framebox');
+    if (tbox) tbox.onclick = function (e) {
+      e = e || window.event;
+      var t = e.target || e.srcElement;
+      if (inBar(t)) return;
+      var bc = document.body.className || '';
+      if (bc.indexOf('hidebar') >= 0) document.body.className = bc.replace(/hidebar/g, '').replace(/\s+/g, ' ').replace(/^ | $/g, '');
+      else document.body.className = bc + ' hidebar';
+    };
     if (btnSound) btnSound.onclick = function () {
       sound = !sound;
       btnSound.textContent = sound ? '🔊' : '🔇';
-      if (curVideo) curVideo.muted = !sound;
+      if (curVideo) {
+        curVideo.muted = !sound;
+        if (!paused && curVideo.paused) tryPlayVideo(curVideo);
+      }
     };
     nextShard();
   }
